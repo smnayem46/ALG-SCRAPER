@@ -1,0 +1,6 @@
+{
+  "name": "YouTube Creator Discovery Engine",
+  "description": "Worldwide YouTube Creator Discovery Engine with live local browser workers, deterministic early India/Bangladesh channel termination system, recommendation graph traversal, and video editing client lead generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

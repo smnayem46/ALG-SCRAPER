@@ -1,0 +1,5 @@
+{
+  "serverUrl": "http://localhost:3000",
+  "workersCount": 8,
+  "browserMode": "live"
+}

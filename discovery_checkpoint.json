@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "lastSavedAt": "2026-08-23T10:52:01.349Z",
+  "leaseTimeoutSeconds": 60,
+  "nextInternalChannelNumber": 1,
+  "graphKeywords": [],
+  "graphRuns": [],
+  "graphChannels": [],
+  "graphChannelKeywords": [],
+  "keywordsQueue": [
+    {
+      "id": "kw_1",
+      "keyword": "travel vlog Germany",
+      "niche": "Travel & Vlogs",
+      "language": "English/German",
+      "region": "Germany",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_2",
+      "keyword": "tech review Japan",
+      "niche": "Tech & AI",
+      "language": "English/Japanese",
+      "region": "Japan",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_3",
+      "keyword": "business podcast USA",
+      "niche": "Business & Finance",
+      "language": "English",
+      "region": "USA",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_4",
+      "keyword": "fitness creator Australia",
+      "niche": "Health & Fitness",
+      "language": "English",
+      "region": "Australia",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_5",
+      "keyword": "luxury travel UK",
+      "niche": "Travel & Vlogs",
+      "language": "English",
+      "region": "UK",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_6",
+      "keyword": "solo travel France",
+      "niche": "Travel & Vlogs",
+      "language": "English/French",
+      "region": "France",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_7",
+      "keyword": "coding tutorial Spain",
+      "niche": "Coding & Dev",
+      "language": "Spanish/English",
+      "region": "Spain",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_8",
+      "keyword": "AI tools breakdown 2026",
+      "niche": "Tech & AI",
+      "language": "English",
+      "region": "Global",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_9",
+      "keyword": "cooking channel Italy",
+      "niche": "Food & Culinary",
+      "language": "Italian/English",
+      "region": "Italy",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    },
+    {
+      "id": "kw_10",
+      "keyword": "documentary film creator Canada",
+      "niche": "Film & Media",
+      "language": "English",
+      "region": "Canada",
+      "status": "PENDING",
+      "resultsCount": 0,
+      "channelsCount": 0,
+      "updatedAt": "2026-08-23T10:45:00.035Z"
+    }
+  ],
+  "creatorDatabase": [],
+  "filteredMusicContent": [],
+  "videoGraph": [],
+  "videoRelationships": [],
+  "recoveryLogs": [],
+  "engineSettings": {
+    "status": "IDLE",
+    "mode": "KEYWORD_DISCOVERY",
+    "browserMode": "live",
+    "maxWorkers": 8,
+    "excludedIndiaCount": 0,
+    "excludedBangladeshCount": 0,
+    "unknownLocationCount": 0,
+    "videosProcessed": 0,
+    "errorsCount": 0,
+    "startTime": null
+  },
+  "recommendationConfig": {
+    "maxDepth": 3,
+    "maxRecommendationsPerVideo": 10,
+    "maxTotalVideos": 5000,
+    "maxTotalChannels": null,
+    "maxRuntimeMinutes": 180
+  },
+  "musicFilterConfig": {
+    "enabled": true,
+    "thresholdScore": 70,
+    "whitelistKeywords": [],
+    "blacklistKeywords": []
+  },
+  "csvDatasets": []
+}

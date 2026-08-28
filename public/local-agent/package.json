@@ -1,0 +1,15 @@
+{
+  "name": "youtube-local-discovery-agent",
+  "version": "1.0.0",
+  "description": "Standalone Local Browser Worker Agent for Worldwide YouTube Creator Discovery Engine",
+  "main": "local_agent.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node local_agent.js",
+    "live": "node local_agent.js --mode=live",
+    "headless": "node local_agent.js --mode=headless"
+  },
+  "dependencies": {
+    "puppeteer": "^22.6.0"
+  }
+}
