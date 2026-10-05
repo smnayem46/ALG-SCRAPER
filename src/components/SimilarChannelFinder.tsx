@@ -652,7 +652,7 @@ export const SimilarChannelFinder: React.FC<SimilarChannelFinderProps> = ({
               {/* Action Button: Find Similar Channels */}
               <div className="pt-2 border-t border-white/10">
                 <button
-                  onClick={handleFindSimilar}
+                  onClick={() => handleFindSimilar()}
                   disabled={isLoading}
                   className="w-full py-3 bg-[#D1FF00] hover:bg-white disabled:opacity-50 text-black font-extrabold uppercase tracking-wider text-xs rounded-sm shadow-md transition-all flex items-center justify-center space-x-2"
                 >

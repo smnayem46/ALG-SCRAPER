@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Search, Code, Sparkles, Youtube, Database, FileText, AlertCircle, Loader2, CheckCircle2, ArrowRight, User, Video } from 'lucide-react';
 import { YouTubeVideo } from '../types';
-import { parsePastedTextToVideos, parseRelativeDateToISO, formatViewCount, getViewTier } from '../utils/youtubeParser';
+import { parsePastedTextToVideos, parseRelativeDateToISO, formatViewCount, getViewTier, parseViewCount } from '../utils/youtubeParser';
 import { SAMPLE_YOUTUBE_VIDEOS } from '../utils/sampleData';
 import { safeFetchJson } from '../utils/api';
 
@@ -90,7 +90,7 @@ export const InputSection: React.FC<InputSectionProps> = ({ onAddVideos }) => {
             ? v.publishedDate
             : parseRelativeDateToISO(relativeDate);
 
-          const views = typeof v.viewCount === 'number' ? v.viewCount : 100000;
+          const views = typeof v.viewCount === 'number' ? v.viewCount : (parseViewCount(v.viewCountText) ?? 0);
           const channelName = v.channelName || v.title || 'YouTube Creator';
           const channelUrl = v.channelUrl || (v.channelName ? `https://www.youtube.com/results?search_query=${encodeURIComponent(v.channelName)}` : '');
 

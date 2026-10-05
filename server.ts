@@ -20,11 +20,83 @@ import {
   CsvUrlStatus,
   CsvDatasetStatus,
 } from "./src/types";
+import {
+  upsertCreator as sqliteUpsertCreator,
+  saveCreators as saveSqliteCreators,
+  getStats as getSqliteStats,
+  listCreators as listSqliteCreators,
+  getCreator as getSqliteCreator,
+  getCreatorHistory as getSqliteCreatorHistory,
+  getCreatorKeywords as getSqliteCreatorKeywords,
+  getDiscoveryEvents as getSqliteDiscoveryEvents,
+  backupDatabase as backupSqliteDatabase,
+  initRun as sqliteInitRun,
+  recordRunResults as sqliteRecordRunResults,
+  completeRun as sqliteCompleteRun,
+  formatRunId as sqliteFormatRunId,
+  getRunCsvPath as sqliteGetRunCsvPath,
+  listRuns as sqliteListRuns,
+  restoreRunRecords as sqliteRestoreRunRecords,
+  checkAndClaimGlobalCreatorUniqueness,
+  findExistingCreatorInSqlite,
+} from "./src/services/sqlite_leads_db";
+import {
+  discoverViaYouTubeApi,
+  getYouTubeApiStatus,
+  getYouTubeApiKey,
+  searchYouTubeApi,
+  fetchChannelsDetailsApi,
+  fetchVideosDetailsApi,
+  YouTubeApiStatus,
+} from "./src/services/youtubeApiService";
+import { processChatMessage, CHAT_ROLES } from "./src/services/geminiChatService";
+import {
+  concurrencyMonitorMiddleware,
+  workerRateLimitMiddleware,
+  generalRateLimitMiddleware,
+  workerFleetLimiter,
+  generalApiLimiter,
+  getCurrentConcurrency,
+} from "./src/services/backendCapacityLimiter";
 
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
+
+// High-capacity production concurrency protection middleware
+app.use(concurrencyMonitorMiddleware);
+
+// Active discovery run tracking for progressive CSV writing
+let activeDiscoveryRunId: string | null = null;
+function getActiveDiscoveryRunId(): string {
+  if (!activeDiscoveryRunId) {
+    activeDiscoveryRunId = sqliteFormatRunId();
+    try {
+      sqliteInitRun(activeDiscoveryRunId);
+    } catch (_) {}
+  }
+  return activeDiscoveryRunId;
+}
+
+function startNewActiveDiscoveryRun(totalKeywords?: number): string {
+  activeDiscoveryRunId = sqliteFormatRunId();
+  try {
+    sqliteInitRun(activeDiscoveryRunId, totalKeywords);
+  } catch (_) {}
+  return activeDiscoveryRunId;
+}
+
+// Permissive CORS middleware for local worker agents and API clients
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, User-Agent");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(200);
+  }
+  next();
+});
 
 app.use(express.json({ limit: "20mb" }));
 app.use(express.urlencoded({ extended: true, limit: "20mb" }));
@@ -128,10 +200,46 @@ export const graphChannelsMap = new Map<string, GraphDiscoveredChannel>();
 export const graphChannelKeywordsList: GraphChannelKeywordLink[] = [];
 
 // ==========================================
+// PERSISTENT STORAGE CONFIGURATION
+// ==========================================
+const DATA_DIR = process.env.PERSISTENCE_DIR || path.join(process.cwd(), "data");
+if (!fs.existsSync(DATA_DIR)) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch (e) {
+    console.error(`Failed to create data directory ${DATA_DIR}:`, e);
+  }
+}
+
+const CHECKPOINT_FILE_PATH = path.join(DATA_DIR, "discovery_checkpoint.json");
+const BACKUP_CHECKPOINT_FILE_PATH = path.join(DATA_DIR, "discovery_checkpoint.backup.json");
+const CSV_DATASETS_FILE_PATH = path.join(DATA_DIR, "csv_datasets.json");
+const ROOT_LEGACY_CHECKPOINT_PATH = path.join(process.cwd(), "discovery_checkpoint.json");
+const ROOT_LEGACY_CSV_PATH = path.join(process.cwd(), "csv_datasets.json");
+
+// Startup migration of legacy files if new paths do not exist yet
+if (!fs.existsSync(CHECKPOINT_FILE_PATH) && fs.existsSync(ROOT_LEGACY_CHECKPOINT_PATH)) {
+  try {
+    fs.copyFileSync(ROOT_LEGACY_CHECKPOINT_PATH, CHECKPOINT_FILE_PATH);
+  } catch (_) {}
+}
+if (!fs.existsSync(CSV_DATASETS_FILE_PATH) && fs.existsSync(ROOT_LEGACY_CSV_PATH)) {
+  try {
+    fs.copyFileSync(ROOT_LEGACY_CSV_PATH, CSV_DATASETS_FILE_PATH);
+  } catch (_) {}
+}
+
+// Track last-known-good stats to safeguard against overwriting with empty datasets
+let lastKnownGoodStats = {
+  creatorsCount: 0,
+  keywordsCount: 0,
+  savedAt: "",
+};
+
+// ==========================================
 // PERSISTENT CSV & URL DATASETS ENGINE
 // ==========================================
 export const csvDatasetsMap = new Map<string, CsvDataset>();
-const CSV_DATASETS_FILE_PATH = path.join(process.cwd(), "csv_datasets.json");
 
 export function saveCsvDatasetsToDisk() {
   try {
@@ -139,15 +247,22 @@ export function saveCsvDatasetsToDisk() {
     const tempPath = `${CSV_DATASETS_FILE_PATH}.tmp`;
     fs.writeFileSync(tempPath, JSON.stringify(list, null, 2), "utf-8");
     fs.renameSync(tempPath, CSV_DATASETS_FILE_PATH);
+    try {
+      fs.copyFileSync(CSV_DATASETS_FILE_PATH, ROOT_LEGACY_CSV_PATH);
+    } catch (_) {}
   } catch (err) {
     console.error("[CSV_DATASETS] Error saving CSV datasets to disk:", err);
   }
 }
 
 export function loadCsvDatasetsFromDisk() {
-  if (!fs.existsSync(CSV_DATASETS_FILE_PATH)) return;
+  let targetPath = CSV_DATASETS_FILE_PATH;
+  if (!fs.existsSync(targetPath) && fs.existsSync(ROOT_LEGACY_CSV_PATH)) {
+    targetPath = ROOT_LEGACY_CSV_PATH;
+  }
+  if (!fs.existsSync(targetPath)) return;
   try {
-    const raw = fs.readFileSync(CSV_DATASETS_FILE_PATH, "utf-8");
+    const raw = fs.readFileSync(targetPath, "utf-8");
     const list = JSON.parse(raw);
     if (Array.isArray(list)) {
       csvDatasetsMap.clear();
@@ -325,9 +440,43 @@ export function resolveOrCreateCanonicalChannel(input: {
 
   const now = new Date().toISOString();
 
+  // 1b. Check permanent SQLite database by channel_id, handle, or channel_url
+  if (!matchedInternalId) {
+    const existingInDb = findExistingCreatorInSqlite(input);
+    if (existingInDb) {
+      matchedInternalId = existingInDb.channel_id;
+      if (!graphChannelsMap.has(matchedInternalId)) {
+        const restoredGraphChannel: GraphDiscoveredChannel = {
+          channelId: matchedInternalId,
+          internalChannelId: matchedInternalId,
+          youtubeChannelId: identity.youtubeChannelId || (matchedInternalId.startsWith('UC') ? matchedInternalId : null),
+          channelName: existingInDb.channel_name || input.channelName || identity.handle || matchedInternalId,
+          handle: existingInDb.handle || identity.handle,
+          channelUrl: existingInDb.channel_url || identity.canonicalUrl,
+          country: existingInDb.country || input.country || 'Unknown',
+          language: input.language || 'English',
+          subscriberCount: existingInDb.subscriber_count ?? input.subscriberCount ?? null,
+          email: existingInDb.business_email || input.email || null,
+          category: input.category || 'General',
+          sampleVideoTitle: existingInDb.video_title || input.sampleVideoTitle || null,
+          sampleVideoUrl: existingInDb.video_url || input.sampleVideoUrl || null,
+          discoveredAt: existingInDb.first_discovered_at || now,
+          lastSeenAt: now,
+          updatedAt: now,
+          runId: input.runId || '',
+          keywords: input.keyword ? [input.keyword] : [],
+          keywordIds: input.keywordId ? [input.keywordId] : [],
+        };
+        (restoredGraphChannel as any).isHistoricallyNew = false;
+        graphChannelsMap.set(matchedInternalId, restoredGraphChannel);
+      }
+    }
+  }
+
   if (matchedInternalId) {
     // Existing Channel - Update & Merge into single permanent record
     const existing = graphChannelsMap.get(matchedInternalId)!;
+    (existing as any).isHistoricallyNew = false;
 
     // Merge Keywords (deduplicated)
     if (input.keyword && !existing.keywords.includes(input.keyword)) {
@@ -413,6 +562,7 @@ export function resolveOrCreateCanonicalChannel(input: {
     keywords: input.keyword ? [input.keyword] : [],
     keywordIds: input.keywordId ? [input.keywordId] : [],
   };
+  (newChannel as any).isHistoricallyNew = (input as any).isHistoricallyNew ?? true;
 
   graphChannelsMap.set(internalChannelId, newChannel);
 
@@ -610,8 +760,6 @@ export function addRecoveryLog(message: string, type: 'info' | 'warning' | 'erro
   }
 }
 
-const CHECKPOINT_FILE_PATH = path.join(process.cwd(), "discovery_checkpoint.json");
-
 let isSavingCheckpoint = false;
 let saveCheckpointPending = false;
 
@@ -623,6 +771,62 @@ export function saveCheckpoint() {
   isSavingCheckpoint = true;
 
   try {
+    const currentCreatorsCount = creatorDatabase.size;
+    const currentKeywordsCount = keywordsQueue.length + (typeof keywordsArchiveMap !== 'undefined' ? keywordsArchiveMap.size : 0);
+
+    // CHECKPOINT SAFETY GUARD:
+    // If the new checkpoint would unexpectedly contain 0 creators when previous had many,
+    // or 0 keywords when previous had many, DO NOT overwrite the healthy checkpoint.
+    if (currentCreatorsCount === 0 && lastKnownGoodStats.creatorsCount > 0) {
+      console.warn(
+        `[CHECKPOINT SAFETY WARNING] Blocked attempt to overwrite populated checkpoint (${lastKnownGoodStats.creatorsCount} creators) with empty dataset (0 creators). Preserving existing checkpoint!`
+      );
+      return;
+    }
+
+    if (currentKeywordsCount === 0 && lastKnownGoodStats.keywordsCount > 0) {
+      console.warn(
+        `[CHECKPOINT SAFETY WARNING] Blocked attempt to overwrite populated checkpoint (${lastKnownGoodStats.keywordsCount} keywords) with empty keyword dataset. Preserving existing checkpoint!`
+      );
+      return;
+    }
+
+    // Secondary defense: Check on-disk file before writing
+    if (fs.existsSync(CHECKPOINT_FILE_PATH)) {
+      try {
+        const diskRaw = fs.readFileSync(CHECKPOINT_FILE_PATH, "utf-8");
+        const diskData = JSON.parse(diskRaw);
+        const diskCreators = Array.isArray(diskData.creatorDatabase) ? diskData.creatorDatabase.length : 0;
+        const diskKeywords = (Array.isArray(diskData.keywordsQueue) ? diskData.keywordsQueue.length : 0) +
+                             (Array.isArray(diskData.keywordsArchive) ? diskData.keywordsArchive.length : 0);
+        if (currentCreatorsCount === 0 && diskCreators > 0) {
+          console.warn(
+            `[CHECKPOINT SAFETY WARNING] On-disk checkpoint contains ${diskCreators} creators, but memory has 0. Overwrite aborted to prevent data loss!`
+          );
+          return;
+        }
+        if (currentKeywordsCount === 0 && diskKeywords > 0) {
+          console.warn(
+            `[CHECKPOINT SAFETY WARNING] On-disk checkpoint contains ${diskKeywords} keywords, but memory has 0. Overwrite aborted to prevent keyword loss!`
+          );
+          return;
+        }
+      } catch (_) {}
+    }
+
+    // Tertiary defense: Check persistent SQLite database before overwriting
+    if (currentCreatorsCount === 0) {
+      try {
+        const sqliteRows = listSqliteCreators({ limit: 10 });
+        if (sqliteRows && sqliteRows.length > 0) {
+          console.warn(
+            `[CHECKPOINT SAFETY WARNING] SQLite database contains creators, but in-memory database has 0. Overwrite aborted to prevent data loss!`
+          );
+          return;
+        }
+      } catch (_) {}
+    }
+
     const checkpointData = {
       version: 1,
       lastSavedAt: new Date().toISOString(),
@@ -633,6 +837,7 @@ export function saveCheckpoint() {
       graphChannels: Array.from(graphChannelsMap.values()),
       graphChannelKeywords: graphChannelKeywordsList,
       keywordsQueue,
+      keywordsArchive: typeof keywordsArchiveMap !== 'undefined' ? Array.from(keywordsArchiveMap.values()) : [],
       creatorDatabase: Array.from(creatorDatabase.values()),
       filteredMusicContent: Array.from(filteredMusicContentMap.values()),
       videoGraph: Array.from(videoGraphMap.values()),
@@ -646,7 +851,37 @@ export function saveCheckpoint() {
 
     const tempPath = `${CHECKPOINT_FILE_PATH}.tmp`;
     fs.writeFileSync(tempPath, JSON.stringify(checkpointData, null, 2), "utf-8");
+
+    // VALIDATION: Read back and confirm parseability before atomic replacement
+    const testParse = JSON.parse(fs.readFileSync(tempPath, "utf-8"));
+    if (!testParse || testParse.version !== 1 || !Array.isArray(testParse.creatorDatabase)) {
+      throw new Error("Checkpoint validation failed on written temp file");
+    }
+
+    // Keep backup copy of last known-good checkpoint
+    if (fs.existsSync(CHECKPOINT_FILE_PATH)) {
+      try {
+        fs.copyFileSync(CHECKPOINT_FILE_PATH, BACKUP_CHECKPOINT_FILE_PATH);
+      } catch (backupErr) {
+        console.warn("Could not create backup checkpoint file:", backupErr);
+      }
+    }
+
+    // Atomically replace
     fs.renameSync(tempPath, CHECKPOINT_FILE_PATH);
+
+    // Also mirror to root legacy path if accessible
+    try {
+      fs.copyFileSync(CHECKPOINT_FILE_PATH, ROOT_LEGACY_CHECKPOINT_PATH);
+    } catch (_) {}
+
+    // Update last-known-good stats
+    lastKnownGoodStats = {
+      creatorsCount: currentCreatorsCount,
+      keywordsCount: currentKeywordsCount,
+      savedAt: checkpointData.lastSavedAt,
+    };
+
     saveCsvDatasetsToDisk();
   } catch (err) {
     console.error("Error writing discovery checkpoint to disk:", err);
@@ -659,10 +894,118 @@ export function saveCheckpoint() {
   }
 }
 
-export function loadCheckpoint() {
-  if (!fs.existsSync(CHECKPOINT_FILE_PATH)) return;
+export function hydrateFromSqliteIfAvailable() {
   try {
-    const raw = fs.readFileSync(CHECKPOINT_FILE_PATH, "utf-8");
+    const sqliteRows = listSqliteCreators({ limit: 100000 });
+    if (sqliteRows && sqliteRows.length > 0) {
+      let restoredCount = 0;
+      for (const r of sqliteRows) {
+        if (!creatorDatabase.has(r.channel_id)) {
+          const c: DiscoveryCreatorState = {
+            id: String(r.channel_id),
+            channelId: String(r.channel_id),
+            channelName: String(r.channel_name || ''),
+            channelUrl: String(r.channel_url || ''),
+            handle: r.handle || null,
+            country: String(r.country || 'Unknown'),
+            countryConfidence: 'High',
+            countrySignals: [],
+            countryVerified: r.country_status === 'VERIFIED',
+            language: 'English',
+            subscriberCount: typeof r.subscriber_count === 'number' ? r.subscriber_count : null,
+            subscriberTier: 'General',
+            subscriberCountVerified: r.subscriber_status === 'VERIFIED',
+            totalViews: null,
+            videoCount: null,
+            averageViews: typeof r.view_count === 'number' ? r.view_count : null,
+            recentAverageViews: null,
+            averageViewsVerified: r.view_status === 'VERIFIED',
+            category: 'General',
+            publicBusinessEmail: r.business_email || null,
+            emailVerified: r.email_status === 'VERIFIED',
+            opportunityScore: 50,
+            opportunityReasons: [],
+            isLead: r.qualified === 1,
+            leadStatus: r.qualified === 1 ? 'QUALIFIED' : 'DISCOVERED',
+            qualificationReasons: [],
+            recordValidationStatus: 'VALID',
+            firstDiscoveredAt: r.first_discovered_at || new Date().toISOString(),
+            lastCheckedAt: r.last_updated_at || r.last_seen_at || new Date().toISOString(),
+            lastSeenAt: r.last_seen_at,
+          };
+          creatorDatabase.set(c.channelId, c);
+          restoredCount++;
+        }
+
+        // Authoritative deduplication index: register all canonical aliases in memory
+        const canonicalId = String(r.channel_id);
+        const identity = extractYouTubeChannelIdentity({
+          channelId: r.channel_id,
+          channelUrl: r.channel_url,
+          channelName: r.channel_name,
+          handle: r.handle,
+        });
+        for (const alias of identity.aliases) {
+          channelLookupIndex.set(alias, canonicalId);
+        }
+        channelLookupIndex.set(canonicalId, canonicalId);
+        if (r.handle) {
+          const cleanH = r.handle.toLowerCase().replace(/^@/, '');
+          channelLookupIndex.set(`@${cleanH}`, canonicalId);
+          channelLookupIndex.set(cleanH, canonicalId);
+        }
+
+        if (!graphChannelsMap.has(canonicalId)) {
+          const restoredGraphChannel: GraphDiscoveredChannel = {
+            channelId: canonicalId,
+            internalChannelId: canonicalId,
+            youtubeChannelId: identity.youtubeChannelId || (canonicalId.startsWith('UC') ? canonicalId : null),
+            channelName: r.channel_name || identity.handle || canonicalId,
+            handle: r.handle || identity.handle,
+            channelUrl: r.channel_url || identity.canonicalUrl,
+            country: r.country || 'Unknown',
+            language: 'English',
+            subscriberCount: typeof r.subscriber_count === 'number' ? r.subscriber_count : null,
+            email: r.business_email || null,
+            category: 'General',
+            sampleVideoTitle: r.video_title || null,
+            sampleVideoUrl: r.video_url || null,
+            discoveredAt: r.first_discovered_at || new Date().toISOString(),
+            lastSeenAt: r.last_seen_at || new Date().toISOString(),
+            updatedAt: r.last_updated_at || new Date().toISOString(),
+            runId: '',
+            keywords: [],
+            keywordIds: [],
+          };
+          (restoredGraphChannel as any).isHistoricallyNew = false;
+          graphChannelsMap.set(canonicalId, restoredGraphChannel);
+        }
+      }
+      if (restoredCount > 0) {
+        console.log(`[PERSISTENCE] Hydrated ${restoredCount} creator(s) from SQLite database into memory.`);
+      }
+    }
+  } catch (err: any) {
+    console.warn(`[SQLite] Startup recovery notice: ${err.message}`);
+  }
+}
+
+export function loadCheckpoint() {
+  let targetPath = CHECKPOINT_FILE_PATH;
+  if (!fs.existsSync(targetPath)) {
+    if (fs.existsSync(ROOT_LEGACY_CHECKPOINT_PATH)) {
+      targetPath = ROOT_LEGACY_CHECKPOINT_PATH;
+    } else if (fs.existsSync(BACKUP_CHECKPOINT_FILE_PATH)) {
+      targetPath = BACKUP_CHECKPOINT_FILE_PATH;
+    } else {
+      console.log(`[PERSISTENCE] No existing checkpoint found at ${CHECKPOINT_FILE_PATH}. Checking SQLite database...`);
+      hydrateFromSqliteIfAvailable();
+      return;
+    }
+  }
+
+  try {
+    const raw = fs.readFileSync(targetPath, "utf-8");
     const data = JSON.parse(raw);
 
     if (Array.isArray(data.graphKeywords)) {
@@ -681,13 +1024,55 @@ export function loadCheckpoint() {
       graphChannelKeywordsList.length = 0;
       graphChannelKeywordsList.push(...data.graphChannelKeywords);
     }
+
+    // Load Keywords & Historical Archive
+    if (typeof keywordsArchiveMap !== 'undefined') {
+      if (Array.isArray(data.keywordsArchive)) {
+        keywordsArchiveMap.clear();
+        data.keywordsArchive.forEach((k: any) => keywordsArchiveMap.set(k.id, k));
+      }
+    }
     if (Array.isArray(data.keywordsQueue)) {
       keywordsQueue.length = 0;
       keywordsQueue.push(...data.keywordsQueue);
+      if (typeof keywordsArchiveMap !== 'undefined') {
+        data.keywordsQueue.forEach((k: any) => {
+          if (!keywordsArchiveMap.has(k.id)) {
+            keywordsArchiveMap.set(k.id, { ...k });
+          }
+        });
+      }
     }
+
     if (Array.isArray(data.creatorDatabase)) {
       creatorDatabase.clear();
       data.creatorDatabase.forEach((c: any) => creatorDatabase.set(c.id || c.channelId, c));
+      try {
+        const sqliteItems = data.creatorDatabase.map((c: any) => ({
+          channel_id: c.channelId || c.internalChannelId || c.id,
+          channel_url: c.channelUrl,
+          channel_name: c.channelName,
+          handle: c.handle,
+          subscriber_count: c.subscriberCount,
+          subscriber_status: c.subscriberCountVerified ? 'VERIFIED' : 'UNKNOWN',
+          country: c.country,
+          country_status: c.countryVerified ? 'VERIFIED' : 'UNKNOWN',
+          business_email: c.publicBusinessEmail,
+          email_status: c.emailVerified ? 'VERIFIED' : 'UNKNOWN',
+          video_id: c.sourceVideoId || (c.sampleVideoUrl ? parseYouTubeVideoId(c.sampleVideoUrl) : null),
+          video_url: c.sampleVideoUrl,
+          video_title: c.sampleVideoTitle,
+          view_count: c.averageViews ?? c.totalViews ?? null,
+          view_status: c.averageViewsVerified ? 'VERIFIED' : 'UNKNOWN',
+          qualified: c.isLead ? 1 : 0,
+          first_discovered_at: c.firstDiscoveredAt,
+          last_seen_at: c.lastSeenAt,
+          last_updated_at: c.reverifiedAt || c.lastCheckedAt || c.lastSeenAt,
+        }));
+        saveSqliteCreators(sqliteItems);
+      } catch (err: any) {
+        console.warn(`[SQLite] Startup sync notice: ${err.message}`);
+      }
     }
     if (Array.isArray(data.filteredMusicContent)) {
       filteredMusicContentMap.clear();
@@ -730,12 +1115,45 @@ export function loadCheckpoint() {
       });
     }
 
+    // Ensure all records from persistent SQLite database are hydrated into memory
+    hydrateFromSqliteIfAvailable();
+
+    // Update last-known-good stats
+    lastKnownGoodStats = {
+      creatorsCount: creatorDatabase.size,
+      keywordsCount: keywordsQueue.length + (typeof keywordsArchiveMap !== 'undefined' ? keywordsArchiveMap.size : 0),
+      savedAt: data.lastSavedAt || new Date().toISOString(),
+    };
+
     // Also check dedicated CSV datasets disk file
     loadCsvDatasetsFromDisk();
 
     // Run deduplication audit & ensure alias index is fully built
     const dedupStats = runDeduplicationAuditAndMigration();
-    console.log(`[RECOVERY] Loaded discovery checkpoint: ${graphKeywordsMap.size} keywords, ${graphChannelsMap.size} unique channels (${dedupStats.mergedCount} deduplicated), ${graphRunsMap.size} runs.`);
+
+    // PRINT DETAILED STARTUP DIAGNOSTICS AS REQUIRED BY SPEC
+    const checkpointExists = fs.existsSync(CHECKPOINT_FILE_PATH);
+    const checkpointSize = checkpointExists ? fs.statSync(CHECKPOINT_FILE_PATH).size : 0;
+    const backupExists = fs.existsSync(BACKUP_CHECKPOINT_FILE_PATH);
+    const creatorsWithEmail = Array.from(creatorDatabase.values()).filter(c => !!c.publicBusinessEmail && c.publicBusinessEmail.trim() !== '').length;
+    const verifiedEmailCount = Array.from(creatorDatabase.values()).filter(c => c.emailVerified === true && !!c.publicBusinessEmail).length;
+    const archivedKwCount = typeof keywordsArchiveMap !== 'undefined' ? keywordsArchiveMap.size : 0;
+
+    console.log('====================================================');
+    console.log('       DISCOVERY ENGINE PERSISTENCE DIAGNOSTICS      ');
+    console.log('====================================================');
+    console.log(`- Exact persistence directory: ${DATA_DIR}`);
+    console.log(`- Checkpoint path:            ${CHECKPOINT_FILE_PATH}`);
+    console.log(`- Checkpoint exists:          ${checkpointExists ? 'YES' : 'NO'}`);
+    console.log(`- Checkpoint file size:       ${checkpointSize} bytes`);
+    console.log(`- Checkpoint lastSavedAt:     ${data.lastSavedAt || 'Unknown'}`);
+    console.log(`- Backup checkpoint exists:   ${backupExists ? 'YES' : 'NO'}`);
+    console.log(`- Number of keywords loaded:  ${keywordsQueue.length} active (historical archive: ${archivedKwCount})`);
+    console.log(`- Number of creators loaded:  ${creatorDatabase.size} (${creatorsWithEmail} with email, ${verifiedEmailCount} verified)`);
+    console.log(`- Number of graph channels:   ${graphChannelsMap.size} (${dedupStats.mergedCount} deduplicated)`);
+    console.log(`- Number of graph runs:       ${graphRunsMap.size}`);
+    console.log(`- Number of video graph nodes:${videoGraphMap.size}`);
+    console.log('====================================================');
   } catch (err) {
     console.error("[RECOVERY] Failed to load checkpoint file:", err);
   }
@@ -820,16 +1238,25 @@ export function executePowerLossRecoveryAudit() {
 
   recalculateRunStatistics();
 
+  // On server startup/restart, discovery engine ALWAYS starts in SYSTEM IDLE state
+  // Only an explicit user action (START or Restore Interrupted) transitions it to active
+  engineSettings.status = 'IDLE';
+  engineSettings.startTime = null;
+  activeDiscoveryRunId = null;
+  creatorDatabase.clear();
+
   if (interruptedRunsCount > 0 || recoveredKeywordsCount > 0 || recoveredNodesCount > 0) {
     addRecoveryLog(
       `⚡ Power Loss / Startup Recovery Executed: Interrupted run(s) detected. Reverted ${recoveredKeywordsCount} keyword(s) & ${recoveredNodesCount} video node(s) to PENDING. All completed progress & channels preserved.`,
       'warning'
     );
-  } else if (graphKeywordsMap.size > 0 || graphChannelsMap.size > 0) {
-    addRecoveryLog(
-      `System booted cleanly. Persistent database restored from checkpoint (${graphKeywordsMap.size} keywords, ${graphChannelsMap.size} channels, ${graphRunsMap.size} runs).`,
-      'info'
-    );
+  } else {
+    if (graphKeywordsMap.size > 0 || graphChannelsMap.size > 0) {
+      addRecoveryLog(
+        `System booted cleanly. Persistent database restored from checkpoint (${graphKeywordsMap.size} keywords, ${graphChannelsMap.size} channels, ${graphRunsMap.size} runs).`,
+        'info'
+      );
+    }
   }
 
   saveCheckpoint();
@@ -1153,14 +1580,11 @@ function extractVideosFromHtmlServer(text: string): any[] {
     }
 
     // Extract View Count
-    let viewCount = 120000;
+    let viewCount: number | null = null;
     const viewMatch = context.match(/"viewCountText":\{"simpleText":"([^"]+)"/i) ||
                       context.match(/"shortViewCountText":\{"simpleText":"([^"]+)"/i);
     if (viewMatch && viewMatch[1]) {
-      const rawViews = viewMatch[1].toLowerCase().replace(/views?/g, '').replace(/,/g, '').trim();
-      if (rawViews.includes('m')) viewCount = Math.round(parseFloat(rawViews) * 1000000);
-      else if (rawViews.includes('k')) viewCount = Math.round(parseFloat(rawViews) * 1000);
-      else if (parseInt(rawViews, 10)) viewCount = parseInt(rawViews, 10);
+      viewCount = parseViewCount(viewMatch[1]);
     }
 
     // Extract Published Date
@@ -1489,7 +1913,7 @@ Return ONLY a valid JSON array of channel objects with these keys:
 - "niche": string (e.g. "${targetNiche || 'AI & Tech'}")
 - "subscriberTier": string (e.g. "100K - 500K", "500K - 1M", "1M+")
 - "description": string (1-2 concise sentences about their channel content)
-- "contactEmail": string (business email if known, e.g. "contact@creator.com" or "Contact via Channel About Page")
+- "contactEmail": string (Extract ONLY real observed public email from text if present, otherwise return "". NEVER fabricate or invent emails like contact@...)
 - "sampleVideoTitle": string (popular or latest video title)
 - "sampleVideoUrl": string (valid YouTube watch URL)
 - "similarityReason": string (why this channel fits the niche and seed audience)`;
@@ -1515,221 +1939,9 @@ Return ONLY a valid JSON array of channel objects with these keys:
       }
     }
 
-    // Extensive fallback channel library across multiple niches & sub-niches if needed
+    // Fallback: If no channels could be suggested, return empty array (no synthetic / demo mock data)
     if (!Array.isArray(suggestedChannels) || suggestedChannels.length === 0) {
-      const fullFallbackLibrary = [
-        {
-          channelName: 'MKBHD Tech Studio',
-          channelUrl: 'https://www.youtube.com/@mkbhd',
-          niche: 'AI & Tech',
-          subscriberTier: '10M+',
-          description: 'In-depth reviews on smartphones, consumer AI gadgets, and tech ecosystems.',
-          contactEmail: 'marques@mkbhd.com',
-          sampleVideoTitle: 'The AI Smartphone Revolution',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-          similarityReason: 'Leading consumer tech and gadget review channel.',
-        },
-        {
-          channelName: 'Fireship',
-          channelUrl: 'https://www.youtube.com/@fireship',
-          niche: 'Coding & Dev',
-          subscriberTier: '3M+',
-          description: 'Fast-paced code tutorials, technology news in 100 seconds, and developer trends.',
-          contactEmail: 'hello@fireship.io',
-          sampleVideoTitle: 'TypeScript 5.8 in 100 Seconds',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=L_LUpnjgPso',
-          similarityReason: 'Top modern web development and software engineering creator.',
-        },
-        {
-          channelName: 'Veritasium',
-          channelUrl: 'https://www.youtube.com/@veritasium',
-          niche: 'Science & Math',
-          subscriberTier: '15M+',
-          description: 'Deep dives into physics, engineering breakthroughs, and counterintuitive science.',
-          contactEmail: 'business@veritasium.com',
-          sampleVideoTitle: 'The Bizarre Physics of Quantum Computing',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=3JZ_D3ELwOQ',
-          similarityReason: 'High-production scientific discovery and engineering channel.',
-        },
-        {
-          channelName: 'Theo - t3.gg',
-          channelUrl: 'https://www.youtube.com/@t3dotgg',
-          niche: 'Coding & Dev',
-          subscriberTier: '400K - 1M',
-          description: 'Full-stack web architecture, React, Next.js, and startup tech stack opinions.',
-          contactEmail: 'theo@t3.gg',
-          sampleVideoTitle: 'Why Next.js Changed Everything',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=THEO_T3_STACK',
-          similarityReason: 'Full-stack software engineering and framework breakdown channel.',
-        },
-        {
-          channelName: 'Two Minute Papers',
-          channelUrl: 'https://www.youtube.com/@twominutepapers',
-          niche: 'AI & Tech',
-          subscriberTier: '1M - 3M',
-          description: 'Breakdowns of cutting-edge artificial intelligence, computer graphics, and neural research.',
-          contactEmail: 'karoly@twominutepapers.com',
-          sampleVideoTitle: 'This New AI Model Generates 3D Worlds',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=f87X6uI1m60',
-          similarityReason: 'Premier research paper and AI model breakdown channel.',
-        },
-        {
-          channelName: 'Ali Abdaal',
-          channelUrl: 'https://www.youtube.com/@aliabdaal',
-          niche: 'Productivity & Business',
-          subscriberTier: '5M+',
-          description: 'Productivity systems, creator economy insights, and tech workflow optimization.',
-          contactEmail: 'business@aliabdaal.com',
-          sampleVideoTitle: 'How to Build an Automated Creator Business',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=k38_L00x12a',
-          similarityReason: 'Leading productivity, creator workflow, and tech setup channel.',
-        },
-        {
-          channelName: 'Matt Wolfe AI',
-          channelUrl: 'https://www.youtube.com/@mattwolfeai',
-          niche: 'AI & Tech',
-          subscriberTier: '600K - 1M',
-          description: 'Weekly AI news, LLM tools, generative video models, and automation guides.',
-          contactEmail: 'matt@futuretools.io',
-          sampleVideoTitle: 'The Most Useful AI Tools Released This Week',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=MATT_WOLFE_VID',
-          similarityReason: 'Top AI software tools and automation discovery channel.',
-        },
-        {
-          channelName: 'Web Dev Simplified',
-          channelUrl: 'https://www.youtube.com/@webdevsimplified',
-          niche: 'Coding & Dev',
-          subscriberTier: '1M - 3M',
-          description: 'Simplifying complex web development concepts, JavaScript frameworks, and CSS tips.',
-          contactEmail: 'kyle@webdevsimplified.com',
-          sampleVideoTitle: 'Learn React Hooks in 20 Minutes',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=WDS_HOOKS_VID',
-          similarityReason: 'Essential web development tutorial and frontend guide channel.',
-        },
-        {
-          channelName: 'NetworkChuck',
-          channelUrl: 'https://www.youtube.com/@networkchuck',
-          niche: 'Coding & Dev',
-          subscriberTier: '3M+',
-          description: 'Cybersecurity, Python programming, cloud networking, and hands-on IT labs.',
-          contactEmail: 'chuck@networkchuck.com',
-          sampleVideoTitle: 'You Need to Learn Python RIGHT NOW!!',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=CHUCK_PYTHON_VID',
-          similarityReason: 'High-energy coding, cloud engineering, and IT career channel.',
-        },
-        {
-          channelName: 'ColdFusion',
-          channelUrl: 'https://www.youtube.com/@coldfusion',
-          niche: 'AI & Tech',
-          subscriberTier: '4M+',
-          description: 'Documentaries on tech monopolies, AI history, silicon chips, and economic trends.',
-          contactEmail: 'dagogo@coldfusion.com',
-          sampleVideoTitle: 'How Nvidia Built a $3 Trillion AI Empire',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=COLDFUSION_NVIDIA',
-          similarityReason: 'Premier long-form tech documentary and Silicon Valley story channel.',
-        },
-        {
-          channelName: 'Sebastian Lague',
-          channelUrl: 'https://www.youtube.com/@sebastianlague',
-          niche: 'Coding & Dev',
-          subscriberTier: '1M - 3M',
-          description: 'Exploring game development, procedural generation, algorithms, and graphics math.',
-          contactEmail: 'sebastian@lague.dev',
-          sampleVideoTitle: 'Coding a Chess AI Engine from Scratch',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=SEBASTIAN_CHESS',
-          similarityReason: 'Creative computer science, simulation, and coding channel.',
-        },
-        {
-          channelName: 'Kara and Nate',
-          channelUrl: 'https://www.youtube.com/@karaandnate',
-          niche: 'Travel & Vlogs',
-          subscriberTier: '3M+',
-          description: 'Nomadic budget and luxury travel across 100+ countries, van life, and airline hacking.',
-          contactEmail: 'hello@karaandnate.com',
-          sampleVideoTitle: 'We Slept in the Most Remote Hotel on Earth',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=KARA_NATE_TRAVEL',
-          similarityReason: 'Leading nomadic travel, budget travel, and lifestyle channel.',
-        },
-        {
-          channelName: 'Graham Stephan',
-          channelUrl: 'https://www.youtube.com/@grahamstephan',
-          niche: 'Personal Finance & Investing',
-          subscriberTier: '4M+',
-          description: 'Real estate house hacking, index fund investing, credit card optimization, and budget planning.',
-          contactEmail: 'grahamstephanbiz@gmail.com',
-          sampleVideoTitle: 'How to Invest $1,000 in 2026',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=GRAHAM_FINANCE',
-          similarityReason: 'Top personal finance, real estate, and passive income creator.',
-        },
-        {
-          channelName: 'Jeff Nippard',
-          channelUrl: 'https://www.youtube.com/@jeffnippard',
-          niche: 'Health & Fitness',
-          subscriberTier: '5M+',
-          description: 'Science-based hypertrophy, home workouts, muscle building techniques, and nutrition guides.',
-          contactEmail: 'team@jeffnippard.com',
-          sampleVideoTitle: 'The Most Effective Science-Based Full Body Workout',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=JEFF_NIPPARD_WORKOUT',
-          similarityReason: 'Premier evidence-based fitness, bodybuilding, and nutrition channel.',
-        },
-        {
-          channelName: 'Joshua Weissman',
-          channelUrl: 'https://www.youtube.com/@joshuaweissman',
-          niche: 'Food & Cooking',
-          subscriberTier: '8M+',
-          description: 'High-energy recipe tutorials, making gourmet food vs budget fast food, and baking techniques.',
-          contactEmail: 'joshua@weissman.com',
-          sampleVideoTitle: 'But Cheaper: Making $1 Gourmet Burgers at Home',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=JOSH_WEISSMAN_FOOD',
-          similarityReason: 'Top culinary, recipe tutorial, and budget food channel.',
-        },
-        {
-          channelName: 'Lofi Girl',
-          channelUrl: 'https://www.youtube.com/@lofigirl',
-          niche: 'Faceless & Ambient',
-          subscriberTier: '14M+',
-          description: '24/7 relaxing lofi hip hop beats, sleep soundscapes, study ambient streams, and focus audio.',
-          contactEmail: 'contact@lofigirl.com',
-          sampleVideoTitle: 'lofi hip hop radio - beats to relax/study to',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
-          similarityReason: 'World leading faceless ambient soundscape and focus music channel.',
-        },
-        {
-          channelName: 'IGN Gaming',
-          channelUrl: 'https://www.youtube.com/@ign',
-          niche: 'Gaming & eSports',
-          subscriberTier: '17M+',
-          description: 'Video game walkthroughs, eSports match recaps, speedrun breakdowns, and game reviews.',
-          contactEmail: 'press@ign.com',
-          sampleVideoTitle: 'Top 10 Open World Games Coming in 2026',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=IGN_GAMING_REVIEW',
-          similarityReason: 'Major gaming news, walkthrough, and eSports coverage channel.',
-        },
-        {
-          channelName: 'Kurzgesagt – In a Nutshell',
-          channelUrl: 'https://www.youtube.com/@kurzgesagt',
-          niche: 'Education & Science',
-          subscriberTier: '22M+',
-          description: 'Animated scientific explanations of space, physics, biology, and historical trivia.',
-          contactEmail: 'info@kurzgesagt.org',
-          sampleVideoTitle: 'What If We Detonated a Nuclear Bomb on the Moon?',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=KURZGESAGT_SPACE',
-          similarityReason: 'Premier educational, scientific documentary, and space facts channel.',
-        },
-        {
-          channelName: 'Andrej Karpathy',
-          channelUrl: 'https://www.youtube.com/@andrejkarpathy',
-          niche: 'AI & Tech',
-          subscriberTier: '500K - 1M',
-          description: 'Deep neural network lectures, building MicroGPT, and core AI engineering concepts.',
-          contactEmail: 'andrej@karpathy.ai',
-          sampleVideoTitle: 'Intro to Large Language Models',
-          sampleVideoUrl: 'https://www.youtube.com/watch?v=KARPATHY_LLM',
-          similarityReason: 'Former OpenAI & Tesla AI Director teaching fundamental AI architecture.',
-        },
-      ];
-
-      suggestedChannels = fullFallbackLibrary;
+      suggestedChannels = [];
     }
 
     // Filter out any excluded or seed channels (Strict token-based de-duplication)
@@ -1909,7 +2121,7 @@ interface DiscoveryCreatorState {
   subscriberTextObserved?: string | null;
   subscriberCountVerified?: boolean;
   subscriberDataState?: 'VERIFIED' | 'UNKNOWN' | 'INVALID';
-  subscriberCountSource?: 'youtube_channel_page' | 'youtube_search_result' | 'none' | null;
+  subscriberCountSource?: string | null;
   totalViews: number | null;
   videoCount: number | null;
   lastUploadDate?: string | null;
@@ -1931,15 +2143,15 @@ interface DiscoveryCreatorState {
   publicBusinessEmail?: string | null;
   emailVerified?: boolean;
   emailDataState?: 'VERIFIED' | 'UNKNOWN' | 'INVALID';
-  emailSource?: 'channel_description' | 'video_description' | 'none' | null;
+  emailSource?: string | null;
   emailSourceUrl?: string | null;
   sourceVideoId?: string | null;
   socialLinks?: string[];
   opportunityScore: number;
   opportunityReasons: string[];
   isLead: boolean;
-  leadStatus: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED';
-  qualificationStatus?: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED';
+  leadStatus: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED' | 'EXCLUDED';
+  qualificationStatus?: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED' | 'EXCLUDED_INDIA' | 'EXCLUDED_BANGLADESH';
   qualificationReason?: string;
   qualificationReasons: string[];
   recordValidationStatus?: 'VALID' | 'INVALID' | 'NEEDS_RECHECK';
@@ -1953,7 +2165,7 @@ interface DiscoveryCreatorState {
   sourceKeyword?: string;
   keywords?: string[];
   discoveredFromKeywords?: string[];
-  verificationStatus?: 'VERIFIED' | 'PARTIALLY_VERIFIED' | 'DEMO_DATA';
+  verificationStatus?: 'VERIFIED' | 'PARTIALLY_VERIFIED' | 'DEMO_DATA' | 'UNVERIFIED' | 'INVALID';
 }
 
 export type WorkerResearchStage =
@@ -2026,17 +2238,36 @@ const leadSettings = {
 
 function evalLeadQualification(c: Partial<DiscoveryCreatorState>): {
   isLead: boolean;
-  leadStatus: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED';
-  qualificationStatus: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED';
+  leadStatus: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED' | 'EXCLUDED';
+  qualificationStatus: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED' | 'EXCLUDED_INDIA' | 'EXCLUDED_BANGLADESH';
   qualificationReason: string;
   qualificationReasons: string[];
 } {
   const reasons: string[] = [];
   let qualified = true;
-  let qualStatus: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED' = 'QUALIFIED';
+  let qualStatus: 'QUALIFIED' | 'NOT_QUALIFIED' | 'REJECTED' | 'EXCLUDED_INDIA' | 'EXCLUDED_BANGLADESH' = 'QUALIFIED';
   let primaryReason = '';
 
-  // 1. Validation Status check
+  // 1. HARD MANDATE: Location exclusion check (India & Bangladesh MUST NEVER be Qualified)
+  if (
+    c.country === 'India' ||
+    c.country === 'Bangladesh' ||
+    c.qualificationStatus === 'EXCLUDED_INDIA' ||
+    c.qualificationStatus === 'EXCLUDED_BANGLADESH' ||
+    c.leadStatus === 'EXCLUDED'
+  ) {
+    const exclCountry = (c.country === 'Bangladesh' || c.qualificationStatus === 'EXCLUDED_BANGLADESH') ? 'Bangladesh' : 'India';
+    const exclStatus = exclCountry === 'Bangladesh' ? 'EXCLUDED_BANGLADESH' : 'EXCLUDED_INDIA';
+    return {
+      isLead: false,
+      leadStatus: 'EXCLUDED',
+      qualificationStatus: exclStatus,
+      qualificationReason: `Excluded country (${exclCountry})`,
+      qualificationReasons: [`🛑 HARD EXCLUSION: Country verified as ${exclCountry} (Excluded territory)`],
+    };
+  }
+
+  // 2. Validation Status check
   if (c.recordValidationStatus === 'INVALID') {
     qualified = false;
     qualStatus = 'REJECTED';
@@ -2044,30 +2275,76 @@ function evalLeadQualification(c: Partial<DiscoveryCreatorState>): {
     reasons.push('❌ Rejected: Record failed data integrity validation audit');
   }
 
-  // 2. Location exclusion check
-  if (c.country === 'India' || c.country === 'Bangladesh') {
-    qualified = false;
-    qualStatus = 'REJECTED';
-    primaryReason = `Excluded country (${c.country})`;
-    reasons.push(`❌ Excluded: Country identified as ${c.country} (excluded territory)`);
-  } else if (c.country === 'Unknown') {
+  if (c.country === 'Unknown') {
     reasons.push('🌐 Location unknown (retained per global discovery policy)');
   } else if (c.country) {
     reasons.push(`✓ Location verified: ${c.country}`);
   }
 
-  // 3. Subscriber Qualification check (Hard Qualification Gate)
-  const subs = c.subscriberCount;
-  if (subs === null || subs === undefined) {
+  // ============================================================
+  // HARD VERIFICATION GATE
+  // A discovered/search/graph record is NEVER a qualified lead
+  // until the real YouTube channel page has been verified.
+  // ============================================================
+
+  if (c.verificationStatus !== 'VERIFIED') {
     qualified = false;
     qualStatus = 'NOT_QUALIFIED';
-    primaryReason = 'Subscriber count could not be verified (not publicly exposed on channel page)';
-    reasons.push(`❌ Not Qualified: Subscriber count unverified or missing (cannot verify min ${leadSettings.minSubscribers.toLocaleString()} subs requirement)`);
+
+    primaryReason =
+      'Channel has not completed real YouTube verification.';
+
+    reasons.push(
+      '❌ Not Qualified: Real channel verification required before qualification.'
+    );
+  }
+
+  // ============================================================
+  // COUNTRY EXCLUSION
+  // ============================================================
+
+  if (c.country === 'India' || c.country === 'Bangladesh') {
+    qualified = false;
+    qualStatus = 'REJECTED';
+
+    primaryReason =
+      `Excluded country (${c.country})`;
+
+    reasons.push(
+      `❌ Excluded: ${c.country} is a prohibited territory.`
+    );
+  }
+
+  // ============================================================
+  // SUBSCRIBER VERIFICATION
+  // ============================================================
+
+  const subs = c.subscriberCount;
+
+  if (
+    !c.subscriberCountVerified ||
+    subs === null ||
+    subs === undefined
+  ) {
+    qualified = false;
+    qualStatus = 'NOT_QUALIFIED';
+
+    primaryReason =
+      'Subscriber count could not be verified from the real YouTube channel page.';
+
+    reasons.push(
+      `❌ Not Qualified: Subscriber count is not verified.`
+    );
   } else if (subs < leadSettings.minSubscribers) {
     qualified = false;
     qualStatus = 'REJECTED';
-    primaryReason = `Observed subscriber count (${subs.toLocaleString()}) is below minimum threshold (${leadSettings.minSubscribers.toLocaleString()})`;
-    reasons.push(`❌ Rejected: Actual subscribers (${subs.toLocaleString()}) < minimum threshold (${leadSettings.minSubscribers.toLocaleString()})`);
+
+    primaryReason =
+      `Observed subscriber count (${subs.toLocaleString()}) is below minimum threshold (${leadSettings.minSubscribers.toLocaleString()}).`;
+
+    reasons.push(
+      `❌ Rejected: ${subs.toLocaleString()} subscribers < ${leadSettings.minSubscribers.toLocaleString()}.`
+    );
   } else if (leadSettings.maxSubscribers > 0 && subs > leadSettings.maxSubscribers) {
     qualified = false;
     qualStatus = 'REJECTED';
@@ -2138,7 +2415,7 @@ function evalLeadQualification(c: Partial<DiscoveryCreatorState>): {
     }
   }
 
-  let leadStatusResult: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED' = 'DISQUALIFIED';
+  let leadStatusResult: 'QUALIFIED' | 'DISCOVERED' | 'DISQUALIFIED' | 'EXCLUDED' = 'DISQUALIFIED';
   if (qualified) {
     leadStatusResult = 'QUALIFIED';
   } else if (qualStatus === 'NOT_QUALIFIED') {
@@ -2229,6 +2506,10 @@ const initialDefaultKeywords: DiscoveryKeywordState[] = [
   { id: 'kw_10', keyword: 'documentary film creator Canada', niche: 'Film & Media', language: 'English', region: 'Canada', status: 'PENDING', resultsCount: 0, channelsCount: 0, updatedAt: new Date().toISOString() },
 ];
 
+// Permanent Historical Keyword Archive
+export const keywordsArchiveMap = new Map<string, DiscoveryKeywordState>();
+initialDefaultKeywords.forEach((k) => keywordsArchiveMap.set(k.id, { ...k }));
+
 const keywordsQueue: DiscoveryKeywordState[] = [...initialDefaultKeywords];
 const creatorDatabase = new Map<string, DiscoveryCreatorState>();
 const connectedWorkers = new Map<string, WorkerState>();
@@ -2258,29 +2539,53 @@ function addLog(message: string, level: 'info' | 'success' | 'warning' | 'error'
 function parseSubscriberCount(text: string | null | undefined): number | null {
   if (!text || typeof text !== 'string') return null;
   const t = text.trim();
-  if (/no\s+subscribers/i.test(t)) return 0;
-  
-  // Guard against video count / view count mistakenly passed
+  if (!t || t === 'NOT FOUND') return null;
+  if (/no\s+(?:subscribers|abonnenten|abonn[eé]s)/i.test(t)) return 0;
+
+  // Guard against video count / view count mistakenly passed without subscriber keyword
   if (/\b(?:videos?|views?|aufrufe|vues|visualizaciones)\b/i.test(t) && !/\b(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(t)) {
     return null;
   }
 
-  // Remove subscriber words
-  const clean = t
-    .replace(/subscribers?/gi, '')
-    .replace(/abonnenten/gi, '')
-    .replace(/abonn[eé]s?/gi, '')
-    .replace(/suscriptores/gi, '')
-    .replace(/abbonati/gi, '')
-    .replace(/inscritos/gi, '')
-    .trim();
+  // 1. Look for explicit subscriber pattern e.g. "11.5K subscribers", "1.25M abonnés", "11,500 subscribers", "999 subscribers"
+  const subRegex = /([\d.,]+)\s*([KMBkmb])?\s*(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)/i;
+  const subMatch = t.match(subRegex);
 
-  if (!clean) return null;
+  let rawNum = '';
+  let unit = '';
 
-  // Handle standard multipliers (1.2K, 12.4K, 125K, 1.2M, 1B)
-  const match = clean.match(/^([\d.,]+)\s*([KMBkmb])?$/);
-  if (match) {
-    let numStr = match[1];
+  if (subMatch) {
+    rawNum = subMatch[1];
+    unit = (subMatch[2] || '').toUpperCase();
+  } else {
+    // 2. Direct standalone multiplier pattern e.g. "11.5K", "1.25M", "999", "11,500"
+    const directMatch = t.match(/^([\d.,]+)\s*([KMBkmb])?$/i);
+    if (directMatch) {
+      rawNum = directMatch[1];
+      unit = (directMatch[2] || '').toUpperCase();
+    } else {
+      // 3. Any multiplier token if present
+      const multiMatch = t.match(/([\d.,]+)\s*([KMBkmb])\b/i);
+      if (multiMatch) {
+        rawNum = multiMatch[1];
+        unit = multiMatch[2].toUpperCase();
+      } else {
+        const pureMatch = t.match(/^\D*([\d.,]+)\D*$/);
+        if (pureMatch && !/\b(?:videos?|views?|aufrufe)\b/i.test(t)) {
+          rawNum = pureMatch[1];
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+
+  if (!rawNum) return null;
+
+  let numStr = rawNum;
+  if (unit) {
+    numStr = numStr.replace(',', '.');
+  } else {
     if (numStr.includes(',') && numStr.includes('.')) {
       if (numStr.indexOf(',') < numStr.indexOf('.')) {
         numStr = numStr.replace(/,/g, '');
@@ -2288,29 +2593,37 @@ function parseSubscriberCount(text: string | null | undefined): number | null {
         numStr = numStr.replace(/\./g, '').replace(',', '.');
       }
     } else if (numStr.includes(',')) {
-      if (match[2]) {
-        numStr = numStr.replace(',', '.');
-      } else if ((numStr.match(/,/g) || []).length === 1 && numStr.split(',')[1].length === 3) {
-        numStr = numStr.replace(',', '');
+      if ((numStr.match(/,/g) || []).length > 1) {
+        numStr = numStr.replace(/,/g, '');
       } else {
-        numStr = numStr.replace(',', '.');
+        const parts = numStr.split(',');
+        if (parts[1].length === 3) {
+          numStr = parts[0] + parts[1];
+        } else {
+          numStr = parts[0] + '.' + parts[1];
+        }
+      }
+    } else if (numStr.includes('.')) {
+      if ((numStr.match(/\./g) || []).length > 1) {
+        numStr = numStr.replace(/\./g, '');
+      } else {
+        const parts = numStr.split('.');
+        if (parts[1].length === 3) {
+          numStr = parts[0] + parts[1];
+        }
       }
     }
-
-    let num = parseFloat(numStr);
-    if (isNaN(num)) return null;
-
-    const unit = (match[2] || '').toUpperCase();
-    if (unit === 'K') num *= 1000;
-    else if (unit === 'M') num *= 1000000;
-    else if (unit === 'B') num *= 1000000000;
-
-    return Math.round(num);
   }
 
-  // Fallback: extract pure digits only if pure number string (e.g. "743", "1", "999")
-  const pureDigits = clean.replace(/[^0-9]/g, '');
-  return pureDigits ? parseInt(pureDigits, 10) : null;
+  const numeric = parseFloat(numStr);
+  if (isNaN(numeric)) return null;
+
+  let multiplier = 1;
+  if (unit === 'K') multiplier = 1000;
+  else if (unit === 'M') multiplier = 1000000;
+  else if (unit === 'B') multiplier = 1000000000;
+
+  return Math.round(numeric * multiplier);
 }
 
 function parseVideoCount(text: string | null | undefined): number | null {
@@ -2321,8 +2634,51 @@ function parseVideoCount(text: string | null | undefined): number | null {
 
 function parseViewCount(text: string | null | undefined): number | null {
   if (!text || typeof text !== 'string') return null;
-  const clean = text.replace(/views?/i, '').replace(/Aufrufe/i, '').replace(/vues/i, '').replace(/visualizaciones/i, '').trim();
-  return parseSubscriberCount(clean);
+  const t = text.trim();
+  if (!t || t === 'NOT FOUND') return null;
+  if (/no\s+(?:views|aufrufe|vues)/i.test(t)) return 0;
+
+  const viewMatch = t.match(/([\d.,]+)\s*([KMBkmb])?\s*(?:views?|aufrufe|vues|visualizaciones|reproducciones)/i);
+  let rawNum = '';
+  let unit = '';
+
+  if (viewMatch) {
+    rawNum = viewMatch[1];
+    unit = (viewMatch[2] || '').toUpperCase();
+  } else {
+    const directMatch = t.match(/^([\d.,]+)\s*([KMBkmb])?$/i);
+    if (directMatch) {
+      rawNum = directMatch[1];
+      unit = (directMatch[2] || '').toUpperCase();
+    } else {
+      const multiMatch = t.match(/([\d.,]+)\s*([KMBkmb])\b/i);
+      if (multiMatch) {
+        rawNum = multiMatch[1];
+        unit = multiMatch[2].toUpperCase();
+      } else {
+        const pureDigits = t.replace(/[^0-9]/g, '');
+        return pureDigits ? parseInt(pureDigits, 10) : null;
+      }
+    }
+  }
+
+  if (!rawNum) return null;
+  let numStr = rawNum;
+  if (unit) {
+    numStr = numStr.replace(',', '.');
+  } else {
+    numStr = numStr.replace(/,/g, '');
+  }
+
+  const numeric = parseFloat(numStr);
+  if (isNaN(numeric)) return null;
+
+  let multiplier = 1;
+  if (unit === 'K') multiplier = 1000;
+  else if (unit === 'M') multiplier = 1000000;
+  else if (unit === 'B') multiplier = 1000000000;
+
+  return Math.round(numeric * multiplier);
 }
 
 function extractAuthenticEmail(text: string | null | undefined): string | null {
@@ -2644,75 +3000,54 @@ function getCanonicalChannelId(nameOrUrl: string): string {
 // Mandate: Exclude India & Bangladesh.
 // KEEP Unknown location. Do NOT classify Hindi/Bengali as India/BD if country is unknown.
 function classifyChannelCountry(
-  channelName: string,
-  description: string = '',
+  _channelName: string,
+  _description: string = '',
   declaredCountry?: string
-): { country: string; confidence: 'High' | 'Medium' | 'Low' | 'Unknown'; signals: string[]; isExcluded: boolean } {
-  const text = `${channelName} ${description} ${declaredCountry || ''}`.toLowerCase();
-  const signals: string[] = [];
+): {
+  country: string;
+  confidence: 'High' | 'Medium' | 'Low' | 'Unknown';
+  signals: string[];
+  isExcluded: boolean;
+} {
+  const country = (declaredCountry || '').trim();
 
-  // Check explicit declaration
-  if (declaredCountry) {
-    const dc = declaredCountry.toLowerCase();
-    if (dc.includes('india') || dc === 'in') {
-      return { country: 'India', confidence: 'High', signals: ['Declared Country: India'], isExcluded: true };
-    }
-    if (dc.includes('bangladesh') || dc === 'bd') {
-      return { country: 'Bangladesh', confidence: 'High', signals: ['Declared Country: Bangladesh'], isExcluded: true };
-    }
-  }
-
-  // Explicit text indicators for India
-  if (
-    text.includes('mumbai') || text.includes('delhi') || text.includes('bangalore') ||
-    text.includes('hyderabad') || text.includes('punjab') || text.includes('kerala') ||
-    text.includes('made in india') || text.includes('indian creator')
-  ) {
-    return { country: 'India', confidence: 'High', signals: ['Geographic keyword match (India)'], isExcluded: true };
+  if (!country || /^unknown$/i.test(country)) {
+    return {
+      country: 'Unknown',
+      confidence: 'Unknown',
+      signals: [],
+      isExcluded: false,
+    };
   }
 
-  // Explicit text indicators for Bangladesh
-  if (
-    text.includes('dhaka') || text.includes('chittagong') || text.includes('sylhet') ||
-    text.includes('bd creator') || text.includes('bangladeshi creator')
-  ) {
-    return { country: 'Bangladesh', confidence: 'High', signals: ['Geographic keyword match (Bangladesh)'], isExcluded: true };
+  if (/^india$/i.test(country)) {
+    return {
+      country: 'India',
+      confidence: 'High',
+      signals: ['YouTube channel page: India'],
+      isExcluded: true,
+    };
   }
 
-  // Detect other countries confidently
-  if (text.includes('germany') || text.includes('berlin') || text.includes('deutschland')) {
-    return { country: 'Germany', confidence: 'High', signals: ['Location: Germany'], isExcluded: false };
-  }
-  if (text.includes('japan') || text.includes('tokyo')) {
-    return { country: 'Japan', confidence: 'High', signals: ['Location: Japan'], isExcluded: false };
-  }
-  if (text.includes('uk') || text.includes('london') || text.includes('united kingdom')) {
-    return { country: 'United Kingdom', confidence: 'High', signals: ['Location: United Kingdom'], isExcluded: false };
-  }
-  if (text.includes('usa') || text.includes('united states') || text.includes('california') || text.includes('new york')) {
-    return { country: 'United States', confidence: 'High', signals: ['Location: United States'], isExcluded: false };
-  }
-  if (text.includes('australia') || text.includes('sydney')) {
-    return { country: 'Australia', confidence: 'High', signals: ['Location: Australia'], isExcluded: false };
-  }
-  if (text.includes('france') || text.includes('paris')) {
-    return { country: 'France', confidence: 'High', signals: ['Location: France'], isExcluded: false };
-  }
-  if (text.includes('canada') || text.includes('toronto')) {
-    return { country: 'Canada', confidence: 'High', signals: ['Location: Canada'], isExcluded: false };
+  if (/^bangladesh$/i.test(country)) {
+    return {
+      country: 'Bangladesh',
+      confidence: 'High',
+      signals: ['YouTube channel page: Bangladesh'],
+      isExcluded: true,
+    };
   }
 
-  // DEFAULT MANDATE RULE: If country cannot be determined confidently -> KEEP THE CREATOR as "Unknown"!
   return {
-    country: 'Unknown',
-    confidence: 'Unknown',
-    signals: ['No country signal detected - Retained per global discovery rule'],
+    country,
+    confidence: 'High',
+    signals: [`YouTube channel page: ${country}`],
     isExcluded: false,
   };
 }
 
-// API: Get Global Engine Stats
-app.get('/api/discovery/stats', (_req, res) => {
+// Helper: Get Engine Stats Snapshot (Shared by /stats and /poll)
+function getEngineStatsSnapshot() {
   // Prune inactive workers older than 20 seconds
   const now = Date.now();
   let connectedCount = 0;
@@ -2758,22 +3093,29 @@ app.get('/api/discovery/stats', (_req, res) => {
     }
   }
 
-  res.json({
+  const isRunning = engineSettings.status === 'RUNNING';
+  const startedAt = isRunning && engineSettings.startTime ? new Date(engineSettings.startTime).toISOString() : null;
+  const runtimeSeconds = isRunning && engineSettings.startTime ? Math.max(0, Math.floor((Date.now() - engineSettings.startTime) / 1000)) : 0;
+
+  return {
     status: engineSettings.status,
     effectiveState,
+    startedAt,
+    runtimeSeconds,
+    currentRunId: isRunning ? activeDiscoveryRunId : null,
     mode: engineSettings.mode,
     browserMode: engineSettings.browserMode,
     maxWorkers: engineSettings.maxWorkers,
     desiredWorkers: engineSettings.maxWorkers,
     connectedWorkers: connectedCount,
-    activeWorkers: activeWorkersCount,
-    activeSearches: running,
-    queuedKeywords: pending,
-    completedKeywords: completed,
-    channelsDiscovered: creatorDatabase.size,
-    qualifiedLeads,
-    videosProcessed: engineSettings.videosProcessed,
-    newChannels: creatorDatabase.size,
+    activeWorkers: isRunning ? activeWorkersCount : 0,
+    activeSearches: isRunning ? running : 0,
+    queuedKeywords: isRunning ? pending : 0,
+    completedKeywords: isRunning ? completed : 0,
+    channelsDiscovered: isRunning ? creatorDatabase.size : 0,
+    qualifiedLeads: isRunning ? qualifiedLeads : 0,
+    videosProcessed: isRunning ? engineSettings.videosProcessed : 0,
+    newChannels: isRunning ? creatorDatabase.size : 0,
     excludedIndia: engineSettings.excludedIndiaCount,
     excludedBangladesh: engineSettings.excludedBangladeshCount,
     unknownLocationCount: engineSettings.unknownLocationCount,
@@ -2782,11 +3124,11 @@ app.get('/api/discovery/stats', (_req, res) => {
     lastCycleAt: new Date().toISOString(),
     recommendationConfig,
     graphStats: calculateGraphStats(),
-  });
-});
+  };
+}
 
-// API: Get Real-Time Country Statistics for Qualified Leads
-app.get('/api/discovery/country-stats', (_req, res) => {
+// Helper: Get Country Stats Snapshot (Shared by /country-stats and /poll)
+function getCountryStatsSnapshot() {
   const countryCounts: Record<string, { count: number; totalScore: number }> = {};
   let totalLeads = 0;
 
@@ -2830,7 +3172,61 @@ app.get('/api/discovery/country-stats', (_req, res) => {
     }))
     .sort((a, b) => b.count - a.count);
 
-  res.json({ success: true, totalLeads, countryStats: list });
+  return { totalLeads, countryStats: list };
+}
+
+// API: Get Global Engine Stats (Preserves 100% existing schema)
+app.get('/api/discovery/stats', generalRateLimitMiddleware, (_req, res) => {
+  res.json(getEngineStatsSnapshot());
+});
+
+// API: Get Real-Time Country Statistics for Qualified Leads
+app.get('/api/discovery/country-stats', generalRateLimitMiddleware, (_req, res) => {
+  const snap = getCountryStatsSnapshot();
+  res.json({ success: true, ...snap });
+});
+
+// API: High-Capacity Consolidated Poll (Reduces 7 parallel client requests into 1)
+app.get('/api/discovery/poll', generalRateLimitMiddleware, (_req, res) => {
+  const stats = getEngineStatsSnapshot();
+  const countryData = getCountryStatsSnapshot();
+  const workers = Array.from(connectedWorkers.values());
+
+  res.json({
+    success: true,
+    stats,
+    keywords: keywordsQueue,
+    workers,
+    totalLeads: countryData.totalLeads,
+    countryStats: countryData.countryStats,
+    leadSettings,
+    logs: engineLogs.slice(0, 100),
+    serverTimestamp: new Date().toISOString(),
+  });
+});
+
+// API: Backend Capacity & Scaling Status
+app.get('/api/discovery/capacity', (_req, res) => {
+  res.json({
+    success: true,
+    concurrency: {
+      currentInFlight: getCurrentConcurrency(),
+      maxServerConcurrency: 1500,
+    },
+    rateLimiting: {
+      workerFleet: workerFleetLimiter.getStats(),
+      generalApi: generalApiLimiter.getStats(),
+    },
+    workerConnections: {
+      connected: connectedWorkers.size,
+      maxAllowedWorkers: engineSettings.maxWorkers,
+    },
+    system: {
+      keepAliveTimeoutMs: 65000,
+      headersTimeoutMs: 66000,
+      maxConnections: 2048,
+    },
+  });
 });
 
 // API: Get/Update Lead Qualification Criteria
@@ -2852,6 +3248,8 @@ app.post('/api/discovery/lead-settings', (req, res) => {
     const q = evalLeadQualification(c);
     c.isLead = q.isLead;
     c.leadStatus = q.leadStatus;
+    c.qualificationStatus = q.qualificationStatus;
+    c.qualificationReason = q.qualificationReason;
     c.qualificationReasons = q.qualificationReasons;
     if (c.isLead) qualifiedCount++;
   }
@@ -2860,7 +3258,7 @@ app.post('/api/discovery/lead-settings', (req, res) => {
   res.json({ success: true, settings: leadSettings, qualifiedCount, totalCreators: creatorDatabase.size });
 });
 
-function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; videoId?: string } = {}): { creator: any | null; isExcluded: boolean } {
+function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; videoId?: string; isHistoricallyNew?: boolean } = {}): { creator: any | null; isExcluded: boolean } {
   if (!item || (!item.channelName && !item.channelUrl && !item.channelId)) {
     return { creator: null, isExcluded: false };
   }
@@ -2904,12 +3302,203 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
   }
 
   // Country classification & Strict India/BD Exclusion
-  const countryCheck = classifyChannelCountry(chanName, item.description || '', item.declaredCountry || item.country);
+  const rawCountryInput = item.country || item.declaredCountry;
+  const countryCheck = classifyChannelCountry(chanName, item.description || '', rawCountryInput);
 
-  if (countryCheck.isExcluded) {
-    if (countryCheck.country === 'India') engineSettings.excludedIndiaCount++;
-    if (countryCheck.country === 'Bangladesh') engineSettings.excludedBangladeshCount++;
-    return { creator: null, isExcluded: true };
+  const isHardExcludedCountry =
+    countryCheck.isExcluded ||
+    item.isExcluded === true ||
+    item.qualificationStatus === 'EXCLUDED_INDIA' ||
+    item.qualificationStatus === 'EXCLUDED_BANGLADESH' ||
+    item.leadStatus === 'EXCLUDED' ||
+    item.country === 'India' ||
+    item.country === 'Bangladesh' ||
+    countryCheck.country === 'India' ||
+    countryCheck.country === 'Bangladesh';
+
+  if (isHardExcludedCountry) {
+    const exclCountry = (item.country === 'Bangladesh' || countryCheck.country === 'Bangladesh' || item.qualificationStatus === 'EXCLUDED_BANGLADESH') ? 'Bangladesh' : 'India';
+    const exclStatus = exclCountry === 'Bangladesh' ? 'EXCLUDED_BANGLADESH' : 'EXCLUDED_INDIA';
+    const exclReason = exclCountry === 'Bangladesh' ? 'Explicit YouTube channel country metadata indicates Bangladesh' : 'Explicit YouTube channel country metadata indicates India';
+
+    if (exclCountry === 'India') engineSettings.excludedIndiaCount++;
+    if (exclCountry === 'Bangladesh') engineSettings.excludedBangladeshCount++;
+
+    // Resolve to single permanent Canonical Channel Identity so stale records are overwritten
+    const { internalChannelId, graphChannel } = resolveOrCreateCanonicalChannel({
+      channelId: item.internalChannelId || item.channelId,
+      channelUrl: identity.canonicalUrl,
+      channelName: chanName,
+      handle: identity.handle,
+      country: exclCountry,
+      language: item.language,
+      subscriberCount: typeof item.subscriberCount === 'number' ? item.subscriberCount : null,
+      email: (item.publicBusinessEmail || item.contactEmail || '').trim() || null,
+      category: item.category,
+      sampleVideoTitle: item.sampleVideoTitle || item.videoTitle,
+      sampleVideoUrl: item.sampleVideoUrl || item.videoUrl,
+      keyword: sourceContext.keyword,
+    });
+
+    const subs = typeof item.subscriberCount === 'number' && !isNaN(item.subscriberCount) ? item.subscriberCount : null;
+    const email = (item.publicBusinessEmail || item.contactEmail || '').trim() || null;
+    const now = new Date().toISOString();
+    const existing = creatorDatabase.get(internalChannelId);
+
+    const prevKeywords = existing?.discoveredFromKeywords || existing?.keywords || [];
+    const mergedKeywords = Array.from(new Set([
+      ...prevKeywords,
+      ...(graphChannel.keywords || []),
+      ...(sourceContext.keyword ? [sourceContext.keyword] : []),
+      ...(item.keywords || []),
+    ]));
+
+    // PERMANENT EMAIL PROTECTION:
+    // If an existing creator has a publicBusinessEmail, and the incoming scrape has no email:
+    // KEEP THE EXISTING EMAIL.
+    const hasNewVerifiedEmail =
+      item.emailVerified === true &&
+      typeof item.publicBusinessEmail === 'string' &&
+      item.publicBusinessEmail.trim() !== '';
+
+    let resolvedEmail: string | null = null;
+    let resolvedEmailVerified = false;
+    let resolvedEmailSource: string | null = null;
+    let resolvedEmailSourceUrl: string | null = null;
+    let resolvedEmailDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = 'UNKNOWN';
+
+    if (hasNewVerifiedEmail) {
+      resolvedEmail = item.publicBusinessEmail!.trim().toLowerCase();
+      resolvedEmailVerified = true;
+      resolvedEmailSource = item.emailSource || 'youtube_channel_page';
+      resolvedEmailSourceUrl = item.emailSourceUrl || null;
+      resolvedEmailDataState = 'VERIFIED';
+    } else if (existing?.publicBusinessEmail) {
+      // PRESERVE EXISTING EMAIL: A new null or unverified scrape must NEVER overwrite a real email!
+      resolvedEmail = existing.publicBusinessEmail;
+      resolvedEmailVerified = existing.emailVerified ?? true;
+      resolvedEmailSource = existing.emailSource || 'historical';
+      resolvedEmailSourceUrl = existing.emailSourceUrl || null;
+      resolvedEmailDataState = existing.emailDataState || 'VERIFIED';
+    } else if (typeof item.publicBusinessEmail === 'string' && item.publicBusinessEmail.trim() !== '') {
+      resolvedEmail = item.publicBusinessEmail.trim().toLowerCase();
+      resolvedEmailVerified = false;
+      resolvedEmailSource = item.emailSource || 'unverified_mention';
+      resolvedEmailSourceUrl = item.emailSourceUrl || null;
+      resolvedEmailDataState = 'UNKNOWN';
+    }
+
+    // SUBSCRIBER PROTECTION:
+    const hasNewVerifiedSubs =
+      item.subscriberCountVerified === true &&
+      typeof item.subscriberCount === 'number' &&
+      !isNaN(item.subscriberCount);
+
+    let resolvedSubs: number | null = null;
+    let resolvedSubsVerified = false;
+    let resolvedSubsSource: string | null = null;
+    let resolvedSubsDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = 'UNKNOWN';
+
+    if (hasNewVerifiedSubs) {
+      resolvedSubs = item.subscriberCount!;
+      resolvedSubsVerified = true;
+      resolvedSubsSource = item.subscriberCountSource || 'youtube_channel_page';
+      resolvedSubsDataState = 'VERIFIED';
+    } else if (existing?.subscriberCount !== null && existing?.subscriberCount !== undefined) {
+      resolvedSubs = existing.subscriberCount;
+      resolvedSubsVerified = existing.subscriberCountVerified ?? true;
+      resolvedSubsSource = existing.subscriberCountSource || 'historical';
+      resolvedSubsDataState = existing.subscriberDataState || 'VERIFIED';
+    } else if (subs !== null) {
+      resolvedSubs = subs;
+      resolvedSubsVerified = false;
+      resolvedSubsSource = 'estimated';
+      resolvedSubsDataState = 'UNKNOWN';
+    }
+
+    const excludedCreator: DiscoveryCreatorState = {
+      id: internalChannelId,
+      internalChannelId,
+      youtubeChannelId: identity.youtubeChannelId || graphChannel.youtubeChannelId || null,
+      channelId: internalChannelId,
+      channelName: chanName,
+      handle: identity.handle || graphChannel.handle || null,
+      channelUrl: identity.canonicalUrl || graphChannel.channelUrl,
+      country: exclCountry,
+      countryConfidence: 'High',
+      countrySignals: countryCheck.signals.length > 0 ? countryCheck.signals : [`Declared Country: ${exclCountry}`],
+      countryVerified: true,
+      countryDataState: 'VERIFIED',
+      countrySource: item.countrySource || 'youtube_channel_metadata',
+      language: item.language || existing?.language || graphChannel.language || 'English',
+      subscriberCount: resolvedSubs,
+      subscriberTier: (resolvedSubs !== null ? (resolvedSubs >= 1000000 ? '1M+' : resolvedSubs >= 100000 ? '100K - 1M' : resolvedSubs >= 10000 ? '10K - 100K' : '<10K') : 'Not Disclosed'),
+      subscriberTextObserved: item.subscriberTextObserved || (resolvedSubs !== null ? `${resolvedSubs.toLocaleString()} subscribers` : 'NOT FOUND'),
+      subscriberCountVerified: resolvedSubsVerified,
+      subscriberDataState: resolvedSubsDataState,
+      subscriberCountSource: resolvedSubsSource,
+      totalViews: item.totalViews || existing?.totalViews || null,
+      videoCount: item.videoCount || existing?.videoCount || null,
+      lastUploadDate: item.lastUploadDate || existing?.lastUploadDate || null,
+      averageViews: item.averageViews || existing?.averageViews || null,
+      recentAverageViews: item.recentAverageViews || existing?.recentAverageViews || null,
+      averageViewsVerified: item.averageViewsVerified || existing?.averageViewsVerified || false,
+      viewsDataState: item.viewsDataState || existing?.viewsDataState || 'UNKNOWN',
+      averageViewsSampleSize: item.averageViewsSampleSize || existing?.averageViewsSampleSize || 0,
+      viewSourceDetails: item.viewSourceDetails || existing?.viewSourceDetails || [],
+      averageViewsCalculationMethod: item.averageViewsCalculationMethod || existing?.averageViewsCalculationMethod || null,
+      uploadFrequency: item.uploadFrequency || existing?.uploadFrequency || null,
+      category: item.category || existing?.category || graphChannel.category || 'General',
+      publicBusinessEmail: resolvedEmail,
+      emailVerified: resolvedEmailVerified,
+      emailDataState: resolvedEmailDataState,
+      emailSource: resolvedEmailSource,
+      emailSourceUrl: resolvedEmailSourceUrl,
+      sourceVideoId: item.sourceVideoId || null,
+      socialLinks: item.socialLinks || [],
+      opportunityScore: 0,
+      opportunityReasons: [`🛑 Hard exclusion: Country verified as ${exclCountry}`],
+      isLead: false,
+      leadStatus: 'EXCLUDED',
+      qualificationStatus: exclStatus,
+      qualificationReason: exclReason,
+      qualificationReasons: [`🛑 HARD EXCLUSION: Country verified as ${exclCountry} (Excluded territory)`],
+      recordValidationStatus: 'VALID',
+      validationIssues: [],
+      reverifiedAt: item.reverifiedAt || now,
+      firstDiscoveredAt: existing?.firstDiscoveredAt || now,
+      lastCheckedAt: now,
+      lastSeenAt: now,
+      sampleVideoTitle: item.sampleVideoTitle || item.videoTitle || null,
+      sampleVideoUrl: item.sampleVideoUrl || item.videoUrl || null,
+      sourceKeyword: sourceContext.keyword || existing?.sourceKeyword,
+      keywords: mergedKeywords,
+      discoveredFromKeywords: mergedKeywords,
+      verificationStatus: 'VERIFIED',
+    };
+
+    creatorDatabase.set(internalChannelId, excludedCreator);
+    try {
+      sqliteUpsertCreator({
+        channel_id: excludedCreator.channelId || internalChannelId,
+        channel_url: excludedCreator.channelUrl,
+        channel_name: excludedCreator.channelName,
+        handle: excludedCreator.handle,
+        subscriber_count: excludedCreator.subscriberCount,
+        subscriber_status: excludedCreator.subscriberCountVerified ? 'VERIFIED' : 'UNKNOWN',
+        country: excludedCreator.country,
+        country_status: excludedCreator.countryVerified ? 'VERIFIED' : 'UNKNOWN',
+        business_email: excludedCreator.publicBusinessEmail,
+        email_status: excludedCreator.emailVerified ? 'VERIFIED' : 'UNKNOWN',
+        video_id: excludedCreator.sampleVideoUrl ? parseYouTubeVideoId(excludedCreator.sampleVideoUrl) : null,
+        video_url: excludedCreator.sampleVideoUrl,
+        video_title: excludedCreator.sampleVideoTitle,
+        qualified: 0,
+        first_discovered_at: excludedCreator.firstDiscoveredAt,
+        last_seen_at: excludedCreator.lastSeenAt,
+      });
+    } catch (_) {}
+    return { creator: excludedCreator, isExcluded: true };
   }
 
   if (countryCheck.country === 'Unknown') {
@@ -2937,8 +3526,81 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
   const vidCount = typeof item.videoCount === 'number' && !isNaN(item.videoCount) ? item.videoCount : null;
   const email = (item.publicBusinessEmail || item.contactEmail || graphChannel.email || '').trim() || null;
 
+  const existing = creatorDatabase.get(internalChannelId);
+  const now = new Date().toISOString();
+
+  // MERGE KEYWORDS (Union existing + graph + source + item)
+  const prevKeywords = existing?.discoveredFromKeywords || existing?.keywords || [];
+  const mergedKeywords = Array.from(new Set([
+    ...prevKeywords,
+    ...(graphChannel.keywords || []),
+    ...(sourceContext.keyword ? [sourceContext.keyword] : []),
+    ...(item.keywords || []),
+  ]));
+
+  // PERMANENT EMAIL PROTECTION:
+  const hasNewVerifiedEmail =
+    item.emailVerified === true &&
+    typeof item.publicBusinessEmail === 'string' &&
+    item.publicBusinessEmail.trim() !== '';
+
+  let resolvedEmail: string | null = null;
+  let resolvedEmailVerified = false;
+  let resolvedEmailSource: string | null = null;
+  let resolvedEmailSourceUrl: string | null = null;
+  let resolvedEmailDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = 'UNKNOWN';
+
+  if (hasNewVerifiedEmail) {
+    resolvedEmail = item.publicBusinessEmail!.trim().toLowerCase();
+    resolvedEmailVerified = true;
+    resolvedEmailSource = item.emailSource || 'youtube_channel_page';
+    resolvedEmailSourceUrl = item.emailSourceUrl || null;
+    resolvedEmailDataState = 'VERIFIED';
+  } else if (existing?.publicBusinessEmail) {
+    // PRESERVE EXISTING EMAIL: A new null or unverified scrape must NEVER overwrite a real email!
+    resolvedEmail = existing.publicBusinessEmail;
+    resolvedEmailVerified = existing.emailVerified ?? true;
+    resolvedEmailSource = existing.emailSource || 'historical';
+    resolvedEmailSourceUrl = existing.emailSourceUrl || null;
+    resolvedEmailDataState = existing.emailDataState || 'VERIFIED';
+  } else if (typeof item.publicBusinessEmail === 'string' && item.publicBusinessEmail.trim() !== '') {
+    resolvedEmail = item.publicBusinessEmail.trim().toLowerCase();
+    resolvedEmailVerified = false;
+    resolvedEmailSource = item.emailSource || 'unverified_mention';
+    resolvedEmailSourceUrl = item.emailSourceUrl || null;
+    resolvedEmailDataState = 'UNKNOWN';
+  }
+
+  // SUBSCRIBER PROTECTION:
+  const hasNewVerifiedSubs =
+    item.subscriberCountVerified === true &&
+    typeof item.subscriberCount === 'number' &&
+    !isNaN(item.subscriberCount);
+
+  let resolvedSubs: number | null = null;
+  let resolvedSubsVerified = false;
+  let resolvedSubsSource: string | null = null;
+  let resolvedSubsDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = 'UNKNOWN';
+
+  if (hasNewVerifiedSubs) {
+    resolvedSubs = item.subscriberCount!;
+    resolvedSubsVerified = true;
+    resolvedSubsSource = item.subscriberCountSource || 'youtube_channel_page';
+    resolvedSubsDataState = 'VERIFIED';
+  } else if (existing?.subscriberCount !== null && existing?.subscriberCount !== undefined) {
+    resolvedSubs = existing.subscriberCount;
+    resolvedSubsVerified = existing.subscriberCountVerified ?? true;
+    resolvedSubsSource = existing.subscriberCountSource || 'historical';
+    resolvedSubsDataState = existing.subscriberDataState || 'VERIFIED';
+  } else if (subs !== null) {
+    resolvedSubs = subs;
+    resolvedSubsVerified = false;
+    resolvedSubsSource = 'estimated';
+    resolvedSubsDataState = 'UNKNOWN';
+  }
+
   let subTier = 'Not Disclosed';
-  const effectiveSubs = subs !== null ? subs : graphChannel.subscriberCount;
+  const effectiveSubs = resolvedSubs !== null ? resolvedSubs : graphChannel.subscriberCount;
   if (effectiveSubs !== null && effectiveSubs !== undefined) {
     if (effectiveSubs >= 1000000) subTier = '1M+';
     else if (effectiveSubs >= 100000) subTier = '100K - 1M';
@@ -2946,17 +3608,57 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
     else subTier = '<10K';
   }
 
-  const existing = creatorDatabase.get(internalChannelId);
-  const now = new Date().toISOString();
+  // COUNTRY PROTECTION:
+  let resolvedCountry = 'Unknown';
+  let resolvedCountryVerified = false;
+  let resolvedCountryConfidence: 'High' | 'Medium' | 'Low' | 'Unknown' = 'Unknown';
+  let resolvedCountrySignals: string[] = [];
+  let resolvedCountrySource: string | null = null;
+  let resolvedCountryDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = 'UNKNOWN';
 
-  const prevKeywords = existing?.discoveredFromKeywords || existing?.keywords || [];
-  const mergedKeywords = Array.from(new Set([...prevKeywords, ...(graphChannel.keywords || []), ...(sourceContext.keyword ? [sourceContext.keyword] : [])]));
+  if (countryCheck.country !== 'Unknown') {
+    resolvedCountry = countryCheck.country;
+    resolvedCountryVerified = item.countryVerified ?? (countryCheck.confidence === 'High');
+    resolvedCountryConfidence = countryCheck.confidence;
+    resolvedCountrySignals = countryCheck.signals;
+    resolvedCountrySource = item.countrySource || (countryCheck.signals?.[0] || null);
+    resolvedCountryDataState = 'VERIFIED';
+  } else if (existing?.country && existing.country !== 'Unknown') {
+    resolvedCountry = existing.country;
+    resolvedCountryVerified = existing.countryVerified ?? false;
+    resolvedCountryConfidence = existing.countryConfidence || 'High';
+    resolvedCountrySignals = existing.countrySignals || [];
+    resolvedCountrySource = existing.countrySource || null;
+    resolvedCountryDataState = existing.countryDataState || 'VERIFIED';
+  }
 
-  const subscriberDataState = subs !== null ? 'VERIFIED' : 'UNKNOWN';
-  const countryDataState = countryCheck.country !== 'Unknown' && (item.countryVerified || countryCheck.confidence === 'High') ? 'VERIFIED' : 'UNKNOWN';
-  const emailDataState = email ? 'VERIFIED' : 'UNKNOWN';
+  // VIEWS PROTECTION:
+  let resolvedAvgViews = avgViews;
+  let resolvedAvgViewsVerified = item.averageViewsVerified ?? (avgViews !== null);
+  let resolvedViewsDataState: 'VERIFIED' | 'UNKNOWN' | 'INVALID' = avgViews !== null ? 'VERIFIED' : 'UNKNOWN';
+
+  if (avgViews !== null) {
+    resolvedAvgViews = avgViews;
+    resolvedAvgViewsVerified = item.averageViewsVerified ?? true;
+    resolvedViewsDataState = 'VERIFIED';
+  } else if (existing?.averageViews !== null && existing?.averageViews !== undefined) {
+    resolvedAvgViews = existing.averageViews;
+    resolvedAvgViewsVerified = existing.averageViewsVerified ?? false;
+    resolvedViewsDataState = existing.viewsDataState || 'VERIFIED';
+  }
+
   const viewSources = item.viewSourceDetails || existing?.viewSourceDetails || [];
-  const viewsDataState = (viewSources.length > 0 || avgViews !== null) ? 'VERIFIED' : 'UNKNOWN';
+
+  // Update permanent canonical graph channel
+  if (resolvedEmail && !graphChannel.email) graphChannel.email = resolvedEmail;
+  if (resolvedSubs !== null && (!graphChannel.subscriberCount || graphChannel.subscriberCount === 0)) {
+    graphChannel.subscriberCount = resolvedSubs;
+  }
+
+  const resolvedVerificationStatus: 'VERIFIED' | 'PARTIALLY_VERIFIED' | 'DEMO_DATA' | 'UNVERIFIED' | 'INVALID' =
+    existing?.verificationStatus === 'VERIFIED' || resolvedSubsVerified
+      ? 'VERIFIED'
+      : (item.verificationStatus || existing?.verificationStatus || 'UNVERIFIED');
 
   const partialCreator: Partial<DiscoveryCreatorState> = {
     id: internalChannelId,
@@ -2966,36 +3668,36 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
     channelName: chanName,
     handle: identity.handle || graphChannel.handle || null,
     channelUrl: identity.canonicalUrl || graphChannel.channelUrl,
-    country: countryCheck.country !== 'Unknown' ? countryCheck.country : (existing?.country || graphChannel.country || 'Unknown'),
-    countryConfidence: countryCheck.confidence,
-    countrySignals: countryCheck.signals,
-    countryVerified: item.countryVerified ?? existing?.countryVerified ?? (countryCheck.confidence === 'High'),
-    countryDataState: countryDataState,
-    countrySource: item.countrySource ?? existing?.countrySource ?? (countryCheck.signals?.[0] || null),
+    country: resolvedCountry,
+    countryConfidence: resolvedCountryConfidence,
+    countrySignals: resolvedCountrySignals,
+    countryVerified: resolvedCountryVerified,
+    countryDataState: resolvedCountryDataState,
+    countrySource: resolvedCountrySource,
     language: item.language || existing?.language || graphChannel.language || 'English',
-    subscriberCount: subs !== null ? subs : existing?.subscriberCount ?? graphChannel.subscriberCount ?? null,
+    subscriberCount: resolvedSubs,
     subscriberTier: subTier !== 'Not Disclosed' ? subTier : existing?.subscriberTier ?? 'Not Disclosed',
-    subscriberTextObserved: item.subscriberTextObserved || existing?.subscriberTextObserved || (subs !== null ? `${subs.toLocaleString()} subscribers` : 'NOT FOUND'),
-    subscriberCountVerified: item.subscriberCountVerified ?? existing?.subscriberCountVerified ?? (subs !== null),
-    subscriberDataState: subscriberDataState,
-    subscriberCountSource: item.subscriberCountSource ?? existing?.subscriberCountSource ?? (subs !== null ? 'youtube_channel_page' : null),
+    subscriberTextObserved: item.subscriberTextObserved || (resolvedSubs !== null ? `${resolvedSubs.toLocaleString()} subscribers` : 'NOT FOUND'),
+    subscriberCountVerified: resolvedSubsVerified,
+    subscriberDataState: resolvedSubsDataState,
+    subscriberCountSource: resolvedSubsSource,
     totalViews: item.totalViews || existing?.totalViews || null,
     videoCount: vidCount !== null ? vidCount : existing?.videoCount ?? null,
     lastUploadDate: item.lastUploadDate || existing?.lastUploadDate || null,
-    averageViews: avgViews !== null ? avgViews : existing?.averageViews ?? null,
-    recentAverageViews: avgViews !== null ? avgViews : existing?.recentAverageViews ?? null,
-    averageViewsVerified: item.averageViewsVerified ?? existing?.averageViewsVerified ?? (avgViews !== null),
-    viewsDataState: viewsDataState,
-    averageViewsSampleSize: item.averageViewsSampleSize ?? existing?.averageViewsSampleSize ?? (viewSources.length || (avgViews !== null ? 1 : 0)),
+    averageViews: resolvedAvgViews,
+    recentAverageViews: resolvedAvgViews,
+    averageViewsVerified: resolvedAvgViewsVerified,
+    viewsDataState: resolvedViewsDataState,
+    averageViewsSampleSize: item.averageViewsSampleSize ?? existing?.averageViewsSampleSize ?? (viewSources.length || (resolvedAvgViews !== null ? 1 : 0)),
     viewSourceDetails: viewSources,
-    averageViewsCalculationMethod: item.averageViewsCalculationMethod ?? existing?.averageViewsCalculationMethod ?? (avgViews !== null ? 'mean of sampled public videos' : null),
+    averageViewsCalculationMethod: item.averageViewsCalculationMethod ?? existing?.averageViewsCalculationMethod ?? (resolvedAvgViews !== null ? 'mean of sampled public videos' : null),
     uploadFrequency: item.uploadFrequency || existing?.uploadFrequency || null,
     category: item.category || existing?.category || graphChannel.category || 'General',
-    publicBusinessEmail: email || existing?.publicBusinessEmail || null,
-    emailVerified: item.emailVerified ?? existing?.emailVerified ?? (!!email && email !== ''),
-    emailDataState: emailDataState,
-    emailSource: item.emailSource ?? existing?.emailSource ?? (email ? 'channel_description' : null),
-    emailSourceUrl: item.emailSourceUrl ?? existing?.emailSourceUrl ?? null,
+    publicBusinessEmail: resolvedEmail,
+    emailVerified: resolvedEmailVerified,
+    emailDataState: resolvedEmailDataState,
+    emailSource: resolvedEmailSource,
+    emailSourceUrl: resolvedEmailSourceUrl,
     sourceVideoId: item.sourceVideoId ?? existing?.sourceVideoId ?? null,
     socialLinks: item.socialLinks || existing?.socialLinks || [],
     sampleVideoTitle: item.sampleVideoTitle || item.videoTitle || existing?.sampleVideoTitle || graphChannel.sampleVideoTitle || null,
@@ -3003,7 +3705,7 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
     sourceKeyword: sourceContext.keyword || existing?.sourceKeyword,
     keywords: mergedKeywords,
     discoveredFromKeywords: mergedKeywords,
-    verificationStatus: 'VERIFIED',
+    verificationStatus: resolvedVerificationStatus,
     recordValidationStatus: item.recordValidationStatus ?? existing?.recordValidationStatus ?? 'VALID',
     validationIssues: item.validationIssues ?? existing?.validationIssues ?? [],
     reverifiedAt: item.reverifiedAt ?? existing?.reverifiedAt ?? null,
@@ -3017,8 +3719,18 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
   partialCreator.opportunityReasons = opp.reasons;
 
   const qual = evalLeadQualification(partialCreator);
-  partialCreator.isLead = qual.isLead;
-  partialCreator.leadStatus = qual.leadStatus;
+  partialCreator.isLead =
+    qual.isLead === true &&
+    partialCreator.verificationStatus === 'VERIFIED' &&
+    partialCreator.subscriberCountVerified === true &&
+    partialCreator.subscriberCount !== null &&
+    partialCreator.country !== 'India' &&
+    partialCreator.country !== 'Bangladesh';
+
+  partialCreator.leadStatus =
+    partialCreator.isLead
+      ? 'QUALIFIED'
+      : qual.leadStatus;
   partialCreator.qualificationStatus = qual.qualificationStatus;
   partialCreator.qualificationReason = qual.qualificationReason;
   partialCreator.qualificationReasons = qual.qualificationReasons;
@@ -3081,12 +3793,166 @@ function upsertCreatorFromRaw(item: any, sourceContext: { keyword?: string; vide
     sourceKeyword: partialCreator.sourceKeyword,
     keywords: partialCreator.keywords || [],
     discoveredFromKeywords: partialCreator.discoveredFromKeywords || [],
-    verificationStatus: 'VERIFIED',
+    verificationStatus: partialCreator.verificationStatus || 'UNVERIFIED',
   };
 
   creatorDatabase.set(internalChannelId, fullCreator);
+  try {
+    sqliteUpsertCreator({
+      channel_id: fullCreator.channelId || internalChannelId,
+      channel_url: fullCreator.channelUrl,
+      channel_name: fullCreator.channelName,
+      handle: fullCreator.handle,
+      subscriber_count: fullCreator.subscriberCount,
+      subscriber_status: fullCreator.subscriberCountVerified ? 'VERIFIED' : 'UNKNOWN',
+      country: fullCreator.country,
+      country_status: fullCreator.countryVerified ? 'VERIFIED' : 'UNKNOWN',
+      business_email: fullCreator.publicBusinessEmail,
+      email_status: fullCreator.emailVerified ? 'VERIFIED' : 'UNKNOWN',
+      video_id: fullCreator.sourceVideoId || (fullCreator.sampleVideoUrl ? parseYouTubeVideoId(fullCreator.sampleVideoUrl) : null),
+      video_url: fullCreator.sampleVideoUrl,
+      video_title: fullCreator.sampleVideoTitle,
+      view_count: fullCreator.averageViews ?? fullCreator.totalViews ?? null,
+      view_status: fullCreator.averageViewsVerified ? 'VERIFIED' : 'UNKNOWN',
+      qualified: fullCreator.isLead ? 1 : 0,
+      first_discovered_at: fullCreator.firstDiscoveredAt,
+      last_seen_at: fullCreator.lastSeenAt,
+      keyword: sourceContext.keyword,
+      keywords: fullCreator.discoveredFromKeywords || fullCreator.keywords,
+    });
+  } catch (_) {}
   return { creator: fullCreator, isExcluded: false };
 }
+
+// ===========================================================================
+// SQLITE LEADS DATABASE INSPECTION ENDPOINTS (ADDITIVE)
+// ===========================================================================
+app.get('/api/discovery/sqlite/stats', (_req, res) => {
+  try {
+    const stats = getSqliteStats();
+    res.json({ success: true, ...stats });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/discovery/sqlite/creators', (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const offset = Number(req.query.offset) || 0;
+    const qualifiedOnly = req.query.qualified === 'true' || req.query.qualified === '1';
+    const rows = listSqliteCreators({ limit, offset, qualifiedOnly });
+    res.json({ success: true, count: rows.length, limit, offset, creators: rows });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/discovery/sqlite/creators/:channelId/history', (req, res) => {
+  try {
+    const { channelId } = req.params;
+    const history = getSqliteCreatorHistory(channelId);
+    const creator = getSqliteCreator(channelId);
+    res.json({ success: true, channelId, creator, history });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/discovery/sqlite/creators/:channelId/keywords', (req, res) => {
+  try {
+    const { channelId } = req.params;
+    const keywords = getSqliteCreatorKeywords(channelId);
+    res.json({ success: true, channelId, count: keywords.length, keywords });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/discovery/sqlite/creators/:channelId/events', (req, res) => {
+  try {
+    const { channelId } = req.params;
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const offset = Number(req.query.offset) || 0;
+    const events = getSqliteDiscoveryEvents({ channelId, limit, offset });
+    res.json({ success: true, channelId, count: events.length, events });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/discovery/sqlite/events', (req, res) => {
+  try {
+    const keyword = typeof req.query.keyword === 'string' ? req.query.keyword : undefined;
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const offset = Number(req.query.offset) || 0;
+    const events = getSqliteDiscoveryEvents({ keyword, limit, offset });
+    res.json({ success: true, count: events.length, events });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/discovery/sqlite/backup', (req, res) => {
+  try {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'manual_request';
+    const result = backupSqliteDatabase(reason);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ===========================================================================
+// YOUTUBE DATA API V3 INSPECTION & TEST ENDPOINTS (ADDITIVE)
+// ===========================================================================
+app.get('/api/discovery/youtube-api/status', (_req, res) => {
+  try {
+    const status = getYouTubeApiStatus();
+    res.json({
+      success: true,
+      status,
+      apiKeyConfigured: !!getYouTubeApiKey(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/discovery/youtube-api/test', async (req, res) => {
+  try {
+    const testKeyword = (req.body?.keyword || 'travel vlog').trim();
+    const apiKey = getYouTubeApiKey();
+    if (!apiKey) {
+      return res.status(400).json({
+        success: false,
+        configured: false,
+        error: 'YouTube_Data_API_v3 secret is not configured in project environment.',
+      });
+    }
+
+    const result = await discoverViaYouTubeApi(testKeyword, { maxPages: 1 });
+    const status = getYouTubeApiStatus();
+
+    res.json({
+      success: result.success,
+      configured: true,
+      status: status.status,
+      error: result.errorReason || status.errorMessage,
+      videosProcessed: result.videosProcessed,
+      creatorsFound: result.creators.length,
+      sampleChannel: result.creators[0]
+        ? {
+            name: result.creators[0].channelName,
+            subs: result.creators[0].subscriberCount,
+            country: result.creators[0].country,
+          }
+        : null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 // API: Set Discovery Engine Mode
 app.post('/api/discovery/mode', (req, res) => {
@@ -3236,7 +4102,8 @@ app.post('/api/discovery/control', (req, res) => {
       if (engineSettings.status !== 'RUNNING') {
         engineSettings.status = 'RUNNING';
         engineSettings.startTime = Date.now();
-        addLog(`▶ Engine started manually in ${engineSettings.mode} mode — status set to RUNNING`, 'info');
+        startNewActiveDiscoveryRun(keywordsQueue.length);
+        addLog(`▶ Engine started manually in ${engineSettings.mode} mode — status set to RUNNING (Run ${activeDiscoveryRunId})`, 'info');
       }
     } else if (action === 'PAUSED') {
       if (engineSettings.status !== 'PAUSED') {
@@ -3247,6 +4114,9 @@ app.post('/api/discovery/control', (req, res) => {
       if (engineSettings.status !== 'STOPPED') {
         engineSettings.status = 'STOPPED';
         engineSettings.startTime = null;
+        if (activeDiscoveryRunId) {
+          try { sqliteCompleteRun(activeDiscoveryRunId, 'COMPLETED'); } catch (_) {}
+        }
         addLog('■ Engine stopped by user', 'info');
       }
     } else if (action === 'IDLE') {
@@ -3304,6 +4174,8 @@ app.post('/api/discovery/keywords/add', (req, res) => {
   };
 
   keywordsQueue.push(newItem);
+  keywordsArchiveMap.set(newItem.id, { ...newItem });
+  saveCheckpoint();
   addLog(`Added keyword to queue: "${cleanKw}"`, 'info');
   res.json({ success: true, keyword: newItem });
 });
@@ -3318,7 +4190,7 @@ app.post('/api/discovery/keywords/bulk-add', (req, res) => {
     if (!cleanKw) continue;
     const exists = keywordsQueue.some((k) => k.keyword.toLowerCase() === cleanKw.toLowerCase());
     if (!exists) {
-      keywordsQueue.push({
+      const newItem: DiscoveryKeywordState = {
         id: `kw_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         keyword: cleanKw,
         niche,
@@ -3328,11 +4200,14 @@ app.post('/api/discovery/keywords/bulk-add', (req, res) => {
         resultsCount: 0,
         channelsCount: 0,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      keywordsQueue.push(newItem);
+      keywordsArchiveMap.set(newItem.id, { ...newItem });
       addedCount++;
     }
   }
 
+  saveCheckpoint();
   addLog(`Bulk added ${addedCount} keywords to discovery queue.`, 'info');
   res.json({ success: true, addedCount, totalQueued: keywordsQueue.length });
 });
@@ -3350,7 +4225,7 @@ app.post('/api/discovery/keywords/expand-worldwide', async (req, res) => {
         const kw = `${prefix} ${reg}`;
         const exists = keywordsQueue.some((k) => k.keyword.toLowerCase() === kw.toLowerCase());
         if (!exists) {
-          keywordsQueue.push({
+          const newItem: DiscoveryKeywordState = {
             id: `kw_exp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
             keyword: kw,
             niche,
@@ -3360,12 +4235,15 @@ app.post('/api/discovery/keywords/expand-worldwide', async (req, res) => {
             resultsCount: 0,
             channelsCount: 0,
             updatedAt: new Date().toISOString(),
-          });
+          };
+          keywordsQueue.push(newItem);
+          keywordsArchiveMap.set(newItem.id, { ...newItem });
           addedCount++;
         }
       }
     }
 
+    saveCheckpoint();
     addLog(`✨ Expanded queue with ${addedCount} worldwide niche keywords!`, 'success');
     res.json({ success: true, addedCount, totalCount: keywordsQueue.length });
   } catch (err: any) {
@@ -3376,9 +4254,30 @@ app.post('/api/discovery/keywords/expand-worldwide', async (req, res) => {
 app.post('/api/discovery/keywords/action', (req, res) => {
   const { action, id } = req.body;
   if (action === 'clear_all') {
+    // Preserve history into keywordsArchiveMap before clearing active queue
+    keywordsQueue.forEach((k) => {
+      if (!keywordsArchiveMap.has(k.id)) {
+        keywordsArchiveMap.set(k.id, { ...k });
+      }
+    });
+    const clearedCount = keywordsQueue.length;
     keywordsQueue.length = 0;
-    addLog('Cleared all keywords from queue.', 'warning');
-    return res.json({ success: true });
+    saveCheckpoint();
+    addLog(`Cleared ${clearedCount} active keywords from queue (preserved in historical archive).`, 'warning');
+    return res.json({ success: true, clearedCount, archiveCount: keywordsArchiveMap.size });
+  }
+
+  if (action === 'restore_from_archive') {
+    let restoredCount = 0;
+    for (const item of keywordsArchiveMap.values()) {
+      if (!keywordsQueue.some((k) => k.id === item.id || k.keyword.toLowerCase() === item.keyword.toLowerCase())) {
+        keywordsQueue.push({ ...item, status: 'PENDING' });
+        restoredCount++;
+      }
+    }
+    saveCheckpoint();
+    addLog(`Restored ${restoredCount} keywords from permanent archive back to active queue.`, 'success');
+    return res.json({ success: true, restoredCount, totalCount: keywordsQueue.length });
   }
 
   const kw = keywordsQueue.find((k) => k.id === id);
@@ -3406,24 +4305,47 @@ app.get('/api/discovery/workers', (_req, res) => {
   res.json({ success: true, workers: list, count: list.length });
 });
 
-// API: Worker Heartbeat
-app.post('/api/discovery/worker-heartbeat', (req, res) => {
+// API: Worker Heartbeat (Protected by high-capacity worker fleet rate limiter)
+app.post('/api/discovery/worker-heartbeat', workerRateLimitMiddleware, (req, res) => {
   const {
     workerId, hostname, ip, type, status, state, detailedStatus, currentKeyword, currentChannel, memoryUsage,
     tasksCompleted, channelsDiscovered, browserPid, browserStatus, pageUrl,
     currentAction, lastNavigation, dataQualityScore
-  } = req.body;
-  if (!workerId) return res.status(400).json({ error: 'workerId required' });
+  } = req.body || {};
+
+  if (!workerId || typeof workerId !== 'string') {
+    console.log('\nWORKER REGISTRATION');
+    console.log(`Worker ID: ${workerId || 'UNKNOWN'}`);
+    console.log(`Hostname: ${hostname || 'Unknown'}`);
+    console.log(`Worker type: ${type || 'Unknown'}`);
+    console.log(`State: ${state || 'Unknown'}`);
+    console.log('Result: REJECTED');
+    console.log('Reason: workerId is required and must be a valid string\n');
+    return res.status(400).json({ error: 'workerId required' });
+  }
 
   const existing = connectedWorkers.get(workerId);
+  const isNewRegistration = !existing;
   const resolvedState: WorkerResearchStage = (state || detailedStatus || status || existing?.state || 'IDLE') as WorkerResearchStage;
   const resolvedStatus = status || (resolvedState === 'IDLE' ? 'IDLE' : 'RUNNING');
+  const resolvedType = type || existing?.type || 'local_live';
+  const resolvedHostname = hostname || existing?.hostname || 'Local Computer';
+
+  if (isNewRegistration) {
+    console.log('\nWORKER REGISTRATION');
+    console.log(`Worker ID: ${workerId}`);
+    console.log(`Hostname: ${resolvedHostname}`);
+    console.log(`Worker type: ${resolvedType}`);
+    console.log(`State: ${resolvedState}`);
+    console.log('Result: ACCEPTED');
+    console.log('Reason: Initial registration accepted and added to worker pool\n');
+  }
 
   const updated: WorkerState = {
     workerId,
-    hostname: hostname || existing?.hostname || 'Local Computer',
+    hostname: resolvedHostname,
     ip: ip || existing?.ip || '127.0.0.1',
-    type: type || existing?.type || 'local_live',
+    type: resolvedType,
     status: resolvedStatus,
     state: resolvedState,
     detailedStatus: detailedStatus || resolvedState,
@@ -3455,26 +4377,68 @@ app.post('/api/discovery/worker-heartbeat', (req, res) => {
     serverStatus: engineSettings.status,
     browserMode: engineSettings.browserMode,
     targetWorkers: engineSettings.maxWorkers,
+    heartbeatIntervalMs: 5000 + Math.floor(Math.random() * 1200),
+    pollIntervalMs: 2500 + Math.floor(Math.random() * 800),
   });
 });
 
 // API: Clear Demo / Synthetic Data
 app.post('/api/discovery/clear-demo-data', (_req, res) => {
-  creatorDatabase.clear();
-  engineSettings.excludedIndiaCount = 0;
-  engineSettings.excludedBangladeshCount = 0;
-  engineSettings.unknownLocationCount = 0;
-  engineSettings.videosProcessed = 0;
-  engineSettings.errorsCount = 0;
+  // SAFETY: Never truncate real discovery records or SQLite database
+  try {
+    backupSqliteDatabase('pre_clear_demo_safety');
+  } catch (_) {}
 
-  for (const kw of keywordsQueue) {
-    kw.status = 'PENDING';
-    kw.resultsCount = 0;
-    kw.channelsCount = 0;
+  let demoPurgedCount = 0;
+  for (const [id, creator] of creatorDatabase.entries()) {
+    if (id.startsWith('demo_') || (creator as any).isDemo === true) {
+      creatorDatabase.delete(id);
+      demoPurgedCount++;
+    }
   }
 
-  addLog('🗑️ All synthetic and demo creator records purged from database.', 'warning');
-  res.json({ success: true, message: 'Demo data cleared', databaseSize: 0 });
+  addLog(`🧹 Purged ${demoPurgedCount} synthetic demo records. All real discovered creators & persistent records preserved.`, 'info');
+  res.json({ success: true, message: `Purged ${demoPurgedCount} demo records. Real data intact.`, databaseSize: creatorDatabase.size });
+});
+
+// ==========================================
+// GEMINI CHATBOT & GOOGLE SEARCH GROUNDING API
+// ==========================================
+app.get('/api/chat/roles', (_req, res) => {
+  res.json({
+    success: true,
+    roles: CHAT_ROLES,
+    models: [
+      { id: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash', type: 'General & Google Search Grounding', speed: 'Balanced' },
+      { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro Preview', type: 'Complex Tasks & Deep Reasoning', speed: 'Deep Analysis' },
+      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', type: 'Fast Tasks & Instant Ideation', speed: 'Fast' },
+    ],
+  });
+});
+
+app.post('/api/chat/message', async (req, res) => {
+  const { message, history, roleId, model, useSearch, contextData } = req.body;
+  if (!message || typeof message !== 'string') {
+    return res.status(400).json({ success: false, error: 'Message text is required' });
+  }
+
+  const result = await processChatMessage({
+    message,
+    history,
+    roleId,
+    model,
+    useSearch,
+    contextData,
+  });
+
+  if (!result.success) {
+    return res.status(500).json({
+      success: false,
+      error: result.error || 'Failed to process message with Gemini',
+    });
+  }
+
+  res.json(result);
 });
 
 // API: Run Single Keyword Test Mode (1 Worker, 1 Keyword)
@@ -3778,8 +4742,8 @@ app.get('/api/discovery/latest-test-report', (_req, res) => {
   res.json({ success: true, report: latestTestReport });
 });
 
-// API: Request Next Task for Local Worker (Strict Central Dispatcher)
-app.get('/api/discovery/next-job', (req, res) => {
+// API: Request Next Task for Local Worker (Strict Central Dispatcher, Protected by Rate Limiter)
+app.get('/api/discovery/next-job', workerRateLimitMiddleware, (req, res) => {
   const workerId = (req.query.workerId as string) || 'local_worker_1';
 
   // 1. ENGINE MUST BE IN RUNNING STATE
@@ -3895,7 +4859,7 @@ app.get('/api/discovery/next-job', (req, res) => {
         isGraphKeyword: true,
         keywordId: targetGraphKw.id,
         keyword: targetGraphKw.keyword,
-        runId: targetGraphKw.runId || `run_${Date.now()}`,
+        runId: targetGraphKw.runId || getActiveDiscoveryRunId(),
         browserMode: engineSettings.browserMode,
       },
     });
@@ -3927,6 +4891,7 @@ app.get('/api/discovery/next-job', (req, res) => {
         depth: targetVideoNode.depth,
         maxRecommendations: recommendationConfig.maxRecommendationsPerVideo,
         browserMode: engineSettings.browserMode,
+        runId: getActiveDiscoveryRunId(),
       },
     });
   } else if (targetKeyword) {
@@ -3954,6 +4919,7 @@ app.get('/api/discovery/next-job', (req, res) => {
         keyword: targetKeyword.keyword,
         niche: targetKeyword.niche,
         browserMode: engineSettings.browserMode,
+        runId: getActiveDiscoveryRunId(),
       },
     });
   }
@@ -3972,8 +4938,8 @@ app.post('/api/discovery/workers/restart', (_req, res) => {
   res.json({ success: true, targetWorkers: engineSettings.maxWorkers, serverStatus: engineSettings.status });
 });
 
-// API: Worker Report Video Recommendation Job Results
-app.post('/api/discovery/report-video-job', (req, res) => {
+// API: Worker Report Video Recommendation Job Results (Rate Limited)
+app.post('/api/discovery/report-video-job', workerRateLimitMiddleware, (req, res) => {
   const { workerId, parentVideoId, parentVideo = {}, recommendations = [], error } = req.body;
 
   const node = videoGraphMap.get(parentVideoId);
@@ -4008,6 +4974,15 @@ app.post('/api/discovery/report-video-job', (req, res) => {
       channelUrl: parentVideo.channelUrl,
       sampleVideoTitle: parentVideo.title,
       sampleVideoUrl: node?.videoUrl || `https://www.youtube.com/watch?v=${parentVideoId}`,
+      verificationStatus: 'UNVERIFIED',
+      subscriberCount: null,
+      subscriberCountVerified: false,
+      publicBusinessEmail: null,
+      emailVerified: false,
+      country: 'Unknown',
+      countryVerified: false,
+      isLead: false,
+      leadStatus: 'DISCOVERED',
     }, { videoId: parentVideoId });
   }
 
@@ -4041,6 +5016,15 @@ app.post('/api/discovery/report-video-job', (req, res) => {
           channelUrl: rec.channelUrl,
           sampleVideoTitle: rec.title,
           sampleVideoUrl: `https://www.youtube.com/watch?v=${childVId}`,
+          verificationStatus: 'UNVERIFIED',
+          subscriberCount: null,
+          subscriberCountVerified: false,
+          publicBusinessEmail: null,
+          emailVerified: false,
+          country: 'Unknown',
+          countryVerified: false,
+          isLead: false,
+          leadStatus: 'DISCOVERED',
         }, { videoId: childVId });
       }
 
@@ -4082,8 +5066,8 @@ app.post('/api/discovery/report-video-job', (req, res) => {
   res.json({ success: true, newNodesAdded, totalNodes: videoGraphMap.size });
 });
 
-// API: Worker Report Job Results (Keyword Search)
-app.post('/api/discovery/report-job', (req, res) => {
+// API: Worker Report Job Results (Keyword Search, Rate Limited)
+app.post('/api/discovery/report-job', workerRateLimitMiddleware, (req, res) => {
   const { workerId, keywordId, keyword, rawText, discoveredCreators = [], excludedCreators = [], error, isGraphKeyword } = req.body;
 
   // Handle explicit early-excluded channels from worker
@@ -4137,9 +5121,18 @@ app.post('/api/discovery/report-job', (req, res) => {
     }
 
     let addedCount = 0;
+    let uniqueCount = 0;
+    let duplicateCount = 0;
+
     for (const item of discoveredCreators) {
+      // 1. Atomically check and claim uniqueness in permanent SQLite database
+      const claim = checkAndClaimGlobalCreatorUniqueness(item, {
+        keyword,
+        runId: activeRunId,
+      });
+
       recordGraphChannelDiscovery({
-        channelId: item.channelId,
+        channelId: claim.canonicalId || item.channelId,
         channelName: item.channelName,
         handle: item.handle,
         channelUrl: item.channelUrl,
@@ -4155,18 +5148,25 @@ app.post('/api/discovery/report-job', (req, res) => {
         runId: activeRunId,
       });
       addedCount++;
+      if (claim.isUnique) {
+        uniqueCount++;
+      } else {
+        duplicateCount++;
+      }
     }
 
     if (gKw) {
       gKw.status = 'Completed';
       gKw.completedAt = new Date().toISOString();
       gKw.channelsFound += discoveredCreators.length;
-      gKw.uniqueChannelsFound += addedCount;
+      gKw.uniqueChannelsFound += uniqueCount;
     }
 
     if (activeRun) {
       activeRun.completedKeywords++;
       activeRun.totalChannelsFound += discoveredCreators.length;
+      activeRun.uniqueChannelsFound = (activeRun.uniqueChannelsFound || 0) + uniqueCount;
+      activeRun.duplicateChannels = (activeRun.duplicateChannels || 0) + duplicateCount;
       activeRun.pendingKeywords = Math.max(0, activeRun.totalKeywords - activeRun.completedKeywords - activeRun.failedKeywords);
 
       if (activeRun.completedKeywords + activeRun.failedKeywords >= activeRun.totalKeywords) {
@@ -4183,10 +5183,15 @@ app.post('/api/discovery/report-job', (req, res) => {
       w.currentKeyword = undefined;
       w.currentChannel = undefined;
       w.tasksCompleted += 1;
-      w.channelsDiscovered += addedCount;
+      w.channelsDiscovered += uniqueCount;
     }
 
     addLog(`Worker ${workerId} completed Graph Keyword "${keyword}" ➔ Discovered ${addedCount} real creator channels`, 'success', workerId, keyword);
+
+    try {
+      const currentRunId = (gKw ? gKw.runId : req.body.runId) || getActiveDiscoveryRunId();
+      sqliteRecordRunResults(currentRunId, keyword, discoveredCreators);
+    } catch (_) {}
 
     recalculateRunStatistics();
     saveCheckpoint();
@@ -4211,14 +5216,22 @@ app.post('/api/discovery/report-job', (req, res) => {
   }
 
   let addedChannels = 0;
+  let uniqueCount = 0;
+  let duplicateCount = 0;
   let excludedBDorIN = 0;
 
   for (const item of discoveredCreators) {
-    const result = upsertCreatorFromRaw(item, { keyword });
+    const claim = checkAndClaimGlobalCreatorUniqueness(item, { keyword });
+    const result = upsertCreatorFromRaw(item, { keyword, isHistoricallyNew: claim.isUnique });
     if (result.isExcluded) {
       excludedBDorIN++;
     } else if (result.creator) {
       addedChannels++;
+      if (claim.isUnique) {
+        uniqueCount++;
+      } else {
+        duplicateCount++;
+      }
 
       // In HYBRID mode, auto-seed discovered videos into recommendation graph!
       if (engineSettings.mode === 'HYBRID' || engineSettings.mode === 'RECOMMENDATION_GRAPH') {
@@ -4247,9 +5260,14 @@ app.post('/api/discovery/report-job', (req, res) => {
   if (kwItem) {
     kwItem.status = 'COMPLETED';
     kwItem.resultsCount += (discoveredCreators.length || 0);
-    kwItem.channelsCount += addedChannels;
+    kwItem.channelsCount += uniqueCount;
     kwItem.updatedAt = new Date().toISOString();
   }
+
+  try {
+    const currentRunId = req.body.runId || getActiveDiscoveryRunId();
+    sqliteRecordRunResults(currentRunId, keyword, discoveredCreators);
+  } catch (_) {}
 
   engineSettings.videosProcessed += (discoveredCreators.length * 5 || 25);
 
@@ -4262,7 +5280,7 @@ app.post('/api/discovery/report-job', (req, res) => {
     w.currentKeyword = undefined;
     w.currentChannel = undefined;
     w.tasksCompleted += 1;
-    w.channelsDiscovered += addedChannels;
+    w.channelsDiscovered += uniqueCount;
   }
 
   addLog(
@@ -4415,6 +5433,7 @@ app.post('/api/discovery/run-cloud-cycle', async (req, res) => {
 
     // Process real candidates by fetching authentic channel metadata
     let addedCount = 0;
+    const verifiedCloudCreators: any[] = [];
     const candidatesToProcess = channelCandidates.slice(0, 8);
 
     for (const cand of candidatesToProcess) {
@@ -4446,12 +5465,18 @@ app.post('/api/discovery/run-cloud-cycle', async (req, res) => {
 
           if (creator && !isExcluded) {
             addedCount++;
+            verifiedCloudCreators.push(creator);
           }
         }
       } catch (err) {
         console.warn('Error fetching live channel:', err);
       }
     }
+
+    try {
+      const activeRunId = getActiveDiscoveryRunId();
+      sqliteRecordRunResults(activeRunId, pendingKw.keyword, verifiedCloudCreators);
+    } catch (_) {}
 
     pendingKw.status = 'COMPLETED';
     pendingKw.channelsCount += addedCount;
@@ -4581,15 +5606,13 @@ app.post('/api/discovery/audit/sanitize', (_req, res) => {
   for (const [id, c] of creatorDatabase.entries()) {
     let modified = false;
 
-    // 1. Scrub synthetic emails
+    // 1. Check for obviously invalid placeholder strings (e.g. "none", "null", "undefined", or no '@')
+    // PERMANENT EMAIL PROTECTION: NEVER delete real emails that have standard user@domain format
     if (c.publicBusinessEmail) {
-      const email = c.publicBusinessEmail.toLowerCase();
-      const isSuspicious = 
-        email.startsWith('business@') || 
-        email.includes('channel.com') ||
-        (!c.emailVerified && c.emailSource === 'none');
+      const email = c.publicBusinessEmail.trim().toLowerCase();
+      const isPlaceholder = email === 'none' || email === 'null' || email === 'undefined' || email === 'n/a' || !email.includes('@');
 
-      if (isSuspicious) {
+      if (isPlaceholder) {
         c.publicBusinessEmail = null;
         c.emailVerified = false;
         c.emailSource = 'none';
@@ -4608,9 +5631,11 @@ app.post('/api/discovery/audit/sanitize', (_req, res) => {
 
     // 3. Re-evaluate lead qualification strictly
     const qual = evalLeadQualification(c);
-    if (c.isLead !== qual.isLead || c.leadStatus !== qual.leadStatus) {
+    if (c.isLead !== qual.isLead || c.leadStatus !== qual.leadStatus || c.qualificationStatus !== qual.qualificationStatus) {
       c.isLead = qual.isLead;
       c.leadStatus = qual.leadStatus;
+      c.qualificationStatus = qual.qualificationStatus;
+      c.qualificationReason = qual.qualificationReason;
       c.qualificationReasons = qual.qualificationReasons;
       if (!c.isLead) disqualifiedCount++;
       modified = true;
@@ -4629,8 +5654,12 @@ app.post('/api/discovery/audit/sanitize', (_req, res) => {
     }
   }
 
+  if (sanitizedCount > 0) {
+    saveCheckpoint();
+  }
+
   addLog(
-    `Data Integrity Sanitization Complete: Sanitized ${sanitizedCount} records, removed ${cleanedEmailCount} unverified emails, disqualified ${disqualifiedCount} non-compliant channels.`,
+    `Data Integrity Sanitization Complete: Sanitized ${sanitizedCount} records, removed ${cleanedEmailCount} placeholder emails, disqualified ${disqualifiedCount} non-compliant channels.`,
     'info'
   );
 
@@ -4641,6 +5670,108 @@ app.post('/api/discovery/audit/sanitize', (_req, res) => {
     disqualifiedCount,
     totalDatabaseSize: creatorDatabase.size,
   });
+});
+
+// API: Data Integrity & Health Diagnostics
+app.get('/api/discovery/data-integrity', (_req, res) => {
+  const creators = Array.from(creatorDatabase.values());
+  const withEmail = creators.filter((c) => !!c.publicBusinessEmail && c.publicBusinessEmail.trim() !== '');
+  const withVerifiedEmail = creators.filter((c) => c.emailVerified === true && !!c.publicBusinessEmail);
+  const withVerifiedSubs = creators.filter((c) => c.subscriberCountVerified === true && c.subscriberCount !== null);
+  const qualifiedLeads = creators.filter((c) => c.isLead === true);
+  const excludedCount = creators.filter((c) => c.country === 'India' || c.country === 'Bangladesh' || c.leadStatus === 'EXCLUDED');
+
+  const checkpointExists = fs.existsSync(CHECKPOINT_FILE_PATH);
+  const checkpointSize = checkpointExists ? fs.statSync(CHECKPOINT_FILE_PATH).size : 0;
+  const backupExists = fs.existsSync(BACKUP_CHECKPOINT_FILE_PATH);
+  const backupSize = backupExists ? fs.statSync(BACKUP_CHECKPOINT_FILE_PATH).size : 0;
+
+  res.json({
+    success: true,
+    timestamp: new Date().toISOString(),
+    metrics: {
+      totalCreators: creators.length,
+      creatorsWithEmail: withEmail.length,
+      creatorsWithVerifiedEmail: withVerifiedEmail.length,
+      creatorsWithVerifiedSubscribers: withVerifiedSubs.length,
+      qualifiedLeads: qualifiedLeads.length,
+      excludedTerritoriesCount: excludedCount.length,
+      activeKeywordsCount: keywordsQueue.length,
+      archivedKeywordsCount: keywordsArchiveMap.size,
+      graphChannelsCount: graphChannelsMap.size,
+      graphRunsCount: graphRunsMap.size,
+      videoGraphNodesCount: videoGraphMap.size,
+    },
+    persistence: {
+      dataDir: DATA_DIR,
+      checkpointPath: CHECKPOINT_FILE_PATH,
+      checkpointExists,
+      checkpointSizeBytes: checkpointSize,
+      backupPath: BACKUP_CHECKPOINT_FILE_PATH,
+      backupExists,
+      backupSizeBytes: backupSize,
+      lastKnownGoodStats,
+    },
+  });
+});
+
+// API: Inspect Backup & Checkpoint
+app.get('/api/discovery/recovery/inspect', (_req, res) => {
+  const inspectFile = (filePath: string) => {
+    if (!fs.existsSync(filePath)) {
+      return { exists: false };
+    }
+    try {
+      const stats = fs.statSync(filePath);
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      const data = JSON.parse(raw);
+      return {
+        exists: true,
+        sizeBytes: stats.size,
+        modifiedAt: stats.mtime.toISOString(),
+        version: data.version,
+        lastSavedAt: data.lastSavedAt,
+        creatorsCount: Array.isArray(data.creatorDatabase) ? data.creatorDatabase.length : 0,
+        activeKeywordsCount: Array.isArray(data.keywordsQueue) ? data.keywordsQueue.length : 0,
+        archivedKeywordsCount: Array.isArray(data.keywordsArchive) ? data.keywordsArchive.length : 0,
+        graphChannelsCount: Array.isArray(data.graphChannels) ? data.graphChannels.length : 0,
+      };
+    } catch (e: any) {
+      return { exists: true, error: e.message };
+    }
+  };
+
+  res.json({
+    success: true,
+    primaryCheckpoint: inspectFile(CHECKPOINT_FILE_PATH),
+    backupCheckpoint: inspectFile(BACKUP_CHECKPOINT_FILE_PATH),
+    legacyCheckpoint: inspectFile(ROOT_LEGACY_CHECKPOINT_PATH),
+  });
+});
+
+// API: Restore From Backup Checkpoint
+app.post('/api/discovery/recovery/restore', (req, res) => {
+  const { source = 'backup' } = req.body || {};
+  const targetPath = source === 'legacy' ? ROOT_LEGACY_CHECKPOINT_PATH : BACKUP_CHECKPOINT_FILE_PATH;
+
+  if (!fs.existsSync(targetPath)) {
+    return res.status(404).json({ success: false, error: `Restore source file not found at ${targetPath}` });
+  }
+
+  try {
+    fs.copyFileSync(targetPath, CHECKPOINT_FILE_PATH);
+    loadCheckpoint();
+    addLog(`System successfully restored from ${source} checkpoint file.`, 'success');
+    res.json({
+      success: true,
+      restoredFrom: targetPath,
+      creatorsCount: creatorDatabase.size,
+      activeKeywordsCount: keywordsQueue.length,
+      archivedKeywordsCount: keywordsArchiveMap.size,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: `Failed to restore from ${targetPath}: ${err.message}` });
+  }
 });
 
 // API: Re-verify Single Channel Against Live YouTube Page
@@ -4760,44 +5891,135 @@ app.get('/api/discovery/graph/stats', (req, res) => {
 
   const keywordsList = Array.from(graphKeywordsMap.values());
   const runsList = Array.from(graphRunsMap.values());
-  const activeRun = runsList.find((r) => r.status === 'Running') || (runId ? graphRunsMap.get(runId as string) : null) || runsList[0] || null;
+  const activeRun =
+    runsList.find((r) => r.status === 'Running' || r.status === 'Paused') ||
+    (engineSettings.status === 'RUNNING' && activeDiscoveryRunId ? graphRunsMap.get(activeDiscoveryRunId) : null) ||
+    null;
 
-  const totalKeywords = keywordsList.length;
-  const pendingKeywords = keywordsList.filter((k) => k.status === 'Pending').length;
-  const processingKeywords = keywordsList.filter((k) => k.status === 'Processing').length;
-  const completedKeywords = keywordsList.filter((k) => k.status === 'Completed').length;
-  const failedKeywords = keywordsList.filter((k) => k.status === 'Failed').length;
+  // Case 1: Explicitly requested ALL historical runs
+  if (runId === 'all') {
+    const totalKeywords = keywordsList.length;
+    const pendingKeywords = keywordsList.filter((k) => k.status === 'Pending').length;
+    const processingKeywords = keywordsList.filter((k) => k.status === 'Processing').length;
+    const completedKeywords = keywordsList.filter((k) => k.status === 'Completed').length;
+    const failedKeywords = keywordsList.filter((k) => k.status === 'Failed').length;
 
-  let filteredChannels = Array.from(graphChannelsMap.values());
-  if (runId && runId !== 'all') {
-    filteredChannels = filteredChannels.filter((c) => c.runId === runId);
+    const filteredChannels = Array.from(graphChannelsMap.values());
+    let totalHits = 0;
+    for (const c of filteredChannels) {
+      totalHits += c.keywords ? c.keywords.length : 1;
+    }
+
+    const uniqueChannels = filteredChannels.filter((c) => (c as any).isHistoricallyNew !== false).length;
+    const duplicateChannels = Math.max(0, totalHits - uniqueChannels);
+    const emailsFound = filteredChannels.filter((c) => !!c.email && c.email.trim() !== '').length;
+
+    return res.json({
+      success: true,
+      stats: {
+        totalKeywords,
+        pendingKeywords,
+        processingKeywords,
+        completedKeywords,
+        failedKeywords,
+        channelsFound: totalHits,
+        uniqueChannels,
+        duplicateChannels,
+        emailsFound,
+        musicFiltered: filteredMusicContentMap.size,
+        totalRuns: runsList.length,
+        activeRunId: 'all',
+        activeRun: null,
+      },
+    });
   }
 
-  let totalHits = 0;
-  for (const c of filteredChannels) {
-    totalHits += c.keywords ? c.keywords.length : 1;
+  // Case 2: Specific historical run selected via runId filter
+  if (runId && runId !== '') {
+    const targetRun = graphRunsMap.get(runId as string) || null;
+    if (targetRun) {
+      const runKeywords = keywordsList.filter((k) => k.runId === targetRun.runId);
+      const runChannels = Array.from(graphChannelsMap.values()).filter((c) => c.runId === targetRun.runId);
+      let totalHits = 0;
+      for (const c of runChannels) {
+        totalHits += c.keywords ? c.keywords.length : 1;
+      }
+      const uniqueChannels = runChannels.filter((c) => (c as any).isHistoricallyNew !== false).length;
+      const duplicateChannels = Math.max(0, totalHits - uniqueChannels);
+      const emailsFound = runChannels.filter((c) => !!c.email && c.email.trim() !== '').length;
+
+      return res.json({
+        success: true,
+        stats: {
+          totalKeywords: runKeywords.length,
+          pendingKeywords: runKeywords.filter((k) => k.status === 'Pending').length,
+          processingKeywords: runKeywords.filter((k) => k.status === 'Processing').length,
+          completedKeywords: runKeywords.filter((k) => k.status === 'Completed').length,
+          failedKeywords: runKeywords.filter((k) => k.status === 'Failed').length,
+          channelsFound: totalHits,
+          uniqueChannels,
+          duplicateChannels,
+          emailsFound,
+          musicFiltered: targetRun.musicFiltered || 0,
+          totalRuns: runsList.length,
+          activeRunId: targetRun.runId,
+          activeRun: targetRun,
+        },
+      });
+    }
   }
 
-  const uniqueChannels = filteredChannels.length;
-  const duplicateChannels = Math.max(0, totalHits - uniqueChannels);
-  const emailsFound = filteredChannels.filter((c) => !!c.email && c.email.trim() !== '').length;
+  // Case 3: Currently active discovery run is in progress
+  if (activeRun) {
+    const runKeywords = keywordsList.filter((k) => k.runId === activeRun.runId);
+    const runChannels = Array.from(graphChannelsMap.values()).filter((c) => c.runId === activeRun.runId);
+    let totalHits = 0;
+    for (const c of runChannels) {
+      totalHits += c.keywords ? c.keywords.length : 1;
+    }
+    const uniqueChannels = runChannels.filter((c) => (c as any).isHistoricallyNew !== false).length;
+    const duplicateChannels = Math.max(0, totalHits - uniqueChannels);
+    const emailsFound = runChannels.filter((c) => !!c.email && c.email.trim() !== '').length;
 
-  res.json({
+    return res.json({
+      success: true,
+      stats: {
+        totalKeywords: runKeywords.length,
+        pendingKeywords: runKeywords.filter((k) => k.status === 'Pending').length,
+        processingKeywords: runKeywords.filter((k) => k.status === 'Processing').length,
+        completedKeywords: runKeywords.filter((k) => k.status === 'Completed').length,
+        failedKeywords: runKeywords.filter((k) => k.status === 'Failed').length,
+        channelsFound: totalHits,
+        uniqueChannels,
+        duplicateChannels,
+        emailsFound,
+        musicFiltered: activeRun.musicFiltered || 0,
+        totalRuns: runsList.length,
+        activeRunId: activeRun.runId,
+        activeRun,
+      },
+    });
+  }
+
+  // Case 4: No discovery active (SYSTEM IDLE)
+  // Per User Directives: Counters must be scoped to current discovery session.
+  // When idle with no active run, all current run counters must be 0.
+  return res.json({
     success: true,
     stats: {
-      totalKeywords,
-      pendingKeywords,
-      processingKeywords,
-      completedKeywords,
-      failedKeywords,
-      channelsFound: totalHits,
-      uniqueChannels,
-      duplicateChannels,
-      emailsFound,
-      musicFiltered: filteredMusicContentMap.size,
+      totalKeywords: 0,
+      pendingKeywords: 0,
+      processingKeywords: 0,
+      completedKeywords: 0,
+      failedKeywords: 0,
+      channelsFound: 0,
+      uniqueChannels: 0,
+      duplicateChannels: 0,
+      emailsFound: 0,
+      musicFiltered: 0,
       totalRuns: runsList.length,
-      activeRunId: activeRun ? activeRun.runId : null,
-      activeRun,
+      activeRunId: null,
+      activeRun: null,
     },
   });
 });
@@ -4896,6 +6118,109 @@ app.post('/api/discovery/graph/keywords/delete', (req, res) => {
   res.json({ success: true, message: `Deleted ${deleted} keywords.` });
 });
 
+// API: All Discovery Runs (Persistent CSV & SQLite Metadata)
+app.get('/api/discovery/runs', (_req, res) => {
+  const diskRuns = sqliteListRuns();
+  const graphRuns = Array.from(graphRunsMap.values());
+  const seenRunIds = new Set<string>();
+  const combined: any[] = [];
+
+  for (const r of diskRuns) {
+    seenRunIds.add(r.run_id);
+    combined.push({
+      runId: r.run_id,
+      startedAt: r.started_at,
+      completedAt: r.completed_at,
+      status: r.status,
+      keywordsTotal: r.keywords_total,
+      keywordsProcessed: r.keywords_processed,
+      creatorsFound: r.creators_found,
+      emailsFound: r.emails_found,
+      csvPath: r.csv_path,
+    });
+  }
+
+  for (const gr of graphRuns) {
+    if (!seenRunIds.has(gr.runId)) {
+      combined.push({
+        runId: gr.runId,
+        startedAt: gr.startTime,
+        completedAt: gr.endTime,
+        status: (gr.status || 'RUNNING').toUpperCase(),
+        keywordsTotal: gr.totalKeywords,
+        keywordsProcessed: gr.completedKeywords,
+        creatorsFound: gr.totalChannelsFound || gr.uniqueChannelsFound || 0,
+        emailsFound: 0,
+        csvPath: sqliteGetRunCsvPath(gr.runId),
+      });
+    }
+  }
+
+  combined.sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
+  res.json({ success: true, runs: combined });
+});
+
+// API: Bulk Restore Specific Discovery Run Into Current Session Workspace
+app.post('/api/discovery/runs/restore', (req, res) => {
+  const { runId } = req.body;
+  if (!runId) {
+    return res.status(400).json({ success: false, error: 'runId is required' });
+  }
+
+  const records = sqliteRestoreRunRecords(runId);
+  creatorDatabase.clear();
+  for (const rec of records) {
+    creatorDatabase.set(rec.channelId || rec.id, rec);
+  }
+
+  addLog(`Restored session from run ${runId}: loaded ${records.length} creator(s).`, 'success');
+  res.json({
+    success: true,
+    runId,
+    restoredCount: records.length,
+    creators: Array.from(creatorDatabase.values()),
+  });
+});
+
+// API: Bulk Restore All Historical Creators from SQLite Database Into Session Workspace
+app.post('/api/discovery/restore-historical', (_req, res) => {
+  hydrateFromSqliteIfAvailable();
+  addLog(`Restored all historical creators from SQLite into active workspace (${creatorDatabase.size} total).`, 'success');
+  res.json({
+    success: true,
+    restoredCount: creatorDatabase.size,
+    creators: Array.from(creatorDatabase.values()),
+  });
+});
+
+// API: Delete Selected Creators from Current Session (SQLite database untouched)
+app.post('/api/discovery/creators/delete-selected', (req, res) => {
+  const { channelIds = [] } = req.body;
+  let deletedCount = 0;
+  for (const id of channelIds) {
+    if (creatorDatabase.delete(id)) {
+      deletedCount++;
+    }
+  }
+  addLog(`Removed ${deletedCount} creator(s) from current session. (SQLite historical database untouched)`, 'info');
+  res.json({
+    success: true,
+    deletedCount,
+    remainingCount: creatorDatabase.size,
+  });
+});
+
+// API: Delete All Creators from Current Session (SQLite database untouched)
+app.post('/api/discovery/creators/delete-all', (_req, res) => {
+  const count = creatorDatabase.size;
+  creatorDatabase.clear();
+  addLog(`Cleared current session creators (${count} cleared). (SQLite historical database untouched)`, 'info');
+  res.json({
+    success: true,
+    clearedCount: count,
+  });
+});
+
 // API: Graph Runs History
 app.get('/api/discovery/graph/runs', (_req, res) => {
   const list = Array.from(graphRunsMap.values()).sort(
@@ -4913,8 +6238,12 @@ app.post('/api/discovery/graph/runs/start', (req, res) => {
 
   engineSettings.status = 'RUNNING';
   engineSettings.mode = 'RECOMMENDATION_GRAPH';
+  engineSettings.startTime = Date.now();
 
-  const runId = `run_${Date.now()}`;
+  const runId = sqliteFormatRunId();
+  activeDiscoveryRunId = runId;
+  sqliteInitRun(runId);
+  creatorDatabase.clear();
   const pendingKeywords = Array.from(graphKeywordsMap.values()).filter(
     (k) =>
       (keywordIds.length === 0 || keywordIds.includes(k.id)) &&
@@ -4964,10 +6293,15 @@ app.post('/api/discovery/graph/runs/control', (req, res) => {
     addLog('⏸️ Graph Discovery paused by user.', 'info');
   } else if (action === 'RESUME') {
     engineSettings.status = 'RUNNING';
+    if (!engineSettings.startTime) {
+      engineSettings.startTime = Date.now();
+    }
     if (run) run.status = 'Running';
     addLog('▶️ Graph Discovery resumed by user.', 'info');
   } else if (action === 'STOP') {
     engineSettings.status = 'STOPPED';
+    engineSettings.startTime = null;
+    activeDiscoveryRunId = null;
     if (run) {
       run.status = 'Stopped';
       run.endTime = new Date().toISOString();
@@ -4994,24 +6328,36 @@ app.get('/api/discovery/recovery/status', (_req, res) => {
   const activeRun = runsList.find((r) => r.status === 'Running' || r.status === 'Paused') || null;
 
   const keywordsList = Array.from(graphKeywordsMap.values());
-  const pendingCount = keywordsList.filter((k) => k.status === 'Pending').length;
-  const completedCount = keywordsList.filter((k) => k.status === 'Completed').length;
-  const processingCount = keywordsList.filter((k) => k.status === 'Processing').length;
-  const failedCount = keywordsList.filter((k) => k.status === 'Failed').length;
+  const runKeywords = interruptedRun
+    ? keywordsList.filter((k) => k.runId === interruptedRun.runId)
+    : activeRun
+    ? keywordsList.filter((k) => k.runId === activeRun.runId)
+    : [];
+
+  const pendingCount = runKeywords.filter((k) => k.status === 'Pending').length;
+  const completedCount = runKeywords.filter((k) => k.status === 'Completed').length;
+  const processingCount = runKeywords.filter((k) => k.status === 'Processing').length;
+  const failedCount = runKeywords.filter((k) => k.status === 'Failed').length;
+
+  const runChannels = interruptedRun
+    ? Array.from(graphChannelsMap.values()).filter((c) => c.runId === interruptedRun.runId)
+    : activeRun
+    ? Array.from(graphChannelsMap.values()).filter((c) => c.runId === activeRun.runId)
+    : [];
 
   res.json({
     success: true,
     hasInterruptedRun: !!interruptedRun,
     interruptedRun,
-    activeRun: activeRun || interruptedRun || runsList[0] || null,
+    activeRun: activeRun,
     stats: {
-      totalKeywords: keywordsList.length,
+      totalKeywords: runKeywords.length,
       completedKeywords: completedCount,
       pendingKeywords: pendingCount,
       processingKeywords: processingCount,
       failedKeywords: failedCount,
-      channelsFound: graphChannelsMap.size,
-      musicFiltered: filteredMusicContentMap.size,
+      channelsFound: runChannels.length,
+      musicFiltered: interruptedRun?.musicFiltered || 0,
     },
     leaseTimeoutSeconds: recoveryConfig.leaseTimeoutSeconds,
     lastCheckpointAt: new Date().toISOString(),
@@ -5048,6 +6394,9 @@ app.post('/api/discovery/recovery/resume', (req, res) => {
   run.lastActivityAt = new Date().toISOString();
   engineSettings.status = 'RUNNING';
   engineSettings.mode = 'RECOMMENDATION_GRAPH';
+  if (!engineSettings.startTime) {
+    engineSettings.startTime = Date.now();
+  }
 
   // 3. Recalculate statistics
   recalculateRunStatistics();
@@ -5079,7 +6428,10 @@ app.post('/api/discovery/recovery/start-new', (req, res) => {
     }
   }
 
-  const runId = `run_${Date.now()}`;
+  const runId = sqliteFormatRunId();
+  activeDiscoveryRunId = runId;
+  sqliteInitRun(runId);
+  creatorDatabase.clear();
   const keywordsList = Array.from(graphKeywordsMap.values());
   
   // Re-arm pending/processing keywords for new run
@@ -5100,8 +6452,8 @@ app.post('/api/discovery/recovery/start-new', (req, res) => {
     completedKeywords: keywordsList.filter((k) => k.status === 'Completed').length,
     failedKeywords: 0,
     pendingKeywords: pendingKeywords.length,
-    totalChannelsFound: graphChannelsMap.size,
-    uniqueChannelsFound: graphChannelsMap.size,
+    totalChannelsFound: 0,
+    uniqueChannelsFound: 0,
     duplicateChannels: 0,
     status: 'Running',
   };
@@ -5110,6 +6462,7 @@ app.post('/api/discovery/recovery/start-new', (req, res) => {
 
   engineSettings.status = 'RUNNING';
   engineSettings.mode = 'RECOMMENDATION_GRAPH';
+  engineSettings.startTime = Date.now();
 
   addRecoveryLog(`🚀 Started new discovery run ${runId} with ${pendingKeywords.length} pending keywords.`, 'info');
   addLog(`🚀 Started new discovery run ${runId}`, 'success');
@@ -5269,119 +6622,333 @@ app.get('/api/discovery/graph/export', (req, res) => {
   res.send(csvContent);
 });
 
-// API: Get Discovered Channels Database with Filters
+// API: Get Discovered Channels Database with Filters and Pagination
 app.get('/api/discovery/channels', (req, res) => {
-  const { search = '', country = '', category = '', minScore = '0', hasEmail = 'false', leadOnly = 'false' } = req.query;
+  const {
+    search = '',
+    country = '',
+    category = '',
+    minScore = '0',
+    hasEmail = 'false',
+    leadOnly = 'false',
+    all = 'false',
+    page,
+    limit,
+  } = req.query;
 
   let list = Array.from(creatorDatabase.values());
 
-  if (leadOnly === 'true') {
-    list = list.filter((c) => c.isLead);
+  // Only fallback to SQLite if full persistent export is explicitly requested (all=true)
+  // For normal session queries, keep Creators DB isolated to current discovery session
+  if (all === 'true' && list.length === 0) {
+    try {
+      const sqliteRows = listSqliteCreators({ limit: 100000 });
+      if (sqliteRows && sqliteRows.length > 0) {
+        list = sqliteRows.map((r) => ({
+          id: String(r.channel_id),
+          channelId: String(r.channel_id),
+          channelName: String(r.channel_name || ''),
+          channelUrl: String(r.channel_url || ''),
+          handle: r.handle || null,
+          country: String(r.country || 'Unknown'),
+          countryConfidence: 'High' as const,
+          countrySignals: [],
+          countryVerified: r.country_status === 'VERIFIED',
+          language: 'English',
+          subscriberCount: typeof r.subscriber_count === 'number' ? r.subscriber_count : null,
+          subscriberTier: 'General',
+          subscriberCountVerified: r.subscriber_status === 'VERIFIED',
+          totalViews: null,
+          videoCount: null,
+          averageViews: typeof r.view_count === 'number' ? r.view_count : null,
+          recentAverageViews: null,
+          averageViewsVerified: r.view_status === 'VERIFIED',
+          category: 'General',
+          publicBusinessEmail: r.business_email || null,
+          emailVerified: r.email_status === 'VERIFIED',
+          opportunityScore: 50,
+          opportunityReasons: [],
+          isLead: r.qualified === 1,
+          leadStatus: (r.qualified === 1 ? 'QUALIFIED' : 'DISCOVERED') as any,
+          qualificationReasons: [],
+          recordValidationStatus: 'VALID' as const,
+          firstDiscoveredAt: r.first_discovered_at || new Date().toISOString(),
+          lastCheckedAt: r.last_updated_at || r.last_seen_at || new Date().toISOString(),
+          lastSeenAt: r.last_seen_at,
+        })) as any;
+      }
+    } catch {}
   }
 
-  if (search) {
-    const q = (search as string).toLowerCase();
-    list = list.filter(
-      (c) =>
-        c.channelName.toLowerCase().includes(q) ||
-        c.category.toLowerCase().includes(q) ||
-        (c.publicBusinessEmail && c.publicBusinessEmail.toLowerCase().includes(q)) ||
-        c.country.toLowerCase().includes(q)
-    );
+  // If 'all' is explicitly true, return complete stored dataset without UI filters
+  if (all !== 'true') {
+    if (leadOnly === 'true') {
+      list = list.filter((c) => c.isLead);
+    }
+
+    if (search) {
+      const q = (search as string).toLowerCase();
+      list = list.filter(
+        (c) =>
+          c.channelName.toLowerCase().includes(q) ||
+          c.category.toLowerCase().includes(q) ||
+          (c.publicBusinessEmail && c.publicBusinessEmail.toLowerCase().includes(q)) ||
+          c.country.toLowerCase().includes(q)
+      );
+    }
+
+    if (country && country !== 'All') {
+      list = list.filter((c) => c.country.toLowerCase() === (country as string).toLowerCase());
+    }
+
+    if (category && category !== 'All') {
+      list = list.filter((c) => c.category.toLowerCase() === (category as string).toLowerCase());
+    }
+
+    const scoreNum = parseInt(minScore as string, 10) || 0;
+    if (scoreNum > 0) {
+      list = list.filter((c) => c.opportunityScore >= scoreNum);
+    }
+
+    if (hasEmail === 'true') {
+      list = list.filter((c) => !!c.publicBusinessEmail && c.publicBusinessEmail.trim() !== '');
+    }
   }
 
-  if (country && country !== 'All') {
-    list = list.filter((c) => c.country.toLowerCase() === (country as string).toLowerCase());
+  // Handle internal pagination if limit and page are supplied
+  if (limit && limit !== 'all' && Number(limit) > 0) {
+    const limitNum = Math.max(1, Number(limit));
+    const pageNum = Math.max(1, Number(page) || 1);
+    const offset = (pageNum - 1) * limitNum;
+    const slice = list.slice(offset, offset + limitNum);
+
+    return res.json({
+      success: true,
+      creators: slice,
+      count: slice.length,
+      totalCount: list.length,
+      page: pageNum,
+      totalPages: Math.ceil(list.length / limitNum),
+      hasMore: offset + slice.length < list.length,
+    });
   }
 
-  if (category && category !== 'All') {
-    list = list.filter((c) => c.category.toLowerCase() === (category as string).toLowerCase());
-  }
-
-  const scoreNum = parseInt(minScore as string, 10) || 0;
-  if (scoreNum > 0) {
-    list = list.filter((c) => c.opportunityScore >= scoreNum);
-  }
-
-  if (hasEmail === 'true') {
-    list = list.filter((c) => !!c.publicBusinessEmail && c.publicBusinessEmail.trim() !== '');
-  }
-
-  res.json({ success: true, creators: list, count: list.length, totalCount: creatorDatabase.size });
+  res.json({
+    success: true,
+    creators: list,
+    count: list.length,
+    totalCount: creatorDatabase.size || list.length,
+  });
 });
 
-// API: Export Leads or All Creators with Verified Data Columns (CSV, JSON)
-app.get('/api/discovery/export/leads', (req, res) => {
-  const { format = 'csv', leadOnly = 'true' } = req.query;
-  let list = Array.from(creatorDatabase.values());
-  if (leadOnly === 'true') {
-    list = list.filter((c) => c.isLead);
-  }
-
+// Helper: Build Complete Creator CSV/JSON Export Data
+function buildCreatorsExportResponse(creators: DiscoveryCreatorState[], format: string, filenamePrefix: string, res: express.Response) {
   if (format === 'json') {
     res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', `attachment; filename="verified_leads_export_${Date.now()}.json"`);
-    return res.send(JSON.stringify(list, null, 2));
+    res.setHeader('Content-Disposition', `attachment; filename="${filenamePrefix}_${Date.now()}.json"`);
+    return res.send(JSON.stringify(creators, null, 2));
   }
 
   const headers = [
     'Channel ID',
-    'YouTube Channel ID',
+    'YouTube Channel',
     'Channel Name',
     'Handle',
     'Channel URL',
     'Country',
     'Country Verified',
     'Country Source',
+    'Country Confidence',
     'Subscribers',
     'Subscribers Verified',
     'Subscribers Source',
+    'Subscriber Tier',
     'Average Views',
     'Average Views Verified',
+    'Recent Average Views',
+    'Total Views',
+    'Video Count',
     'Business Email',
     'Email Verified',
     'Email Source',
     'Email Source URL',
+    'Language',
+    'Category',
     'Opportunity Score',
     'Lead Status',
+    'Is Qualified Lead',
+    'Qualification Status',
+    'Qualification Reason',
     'Qualification Reasons',
     'Validation Status',
-    'Re-verified At',
+    'Sample Video Title',
+    'Sample Video URL',
+    'Source Keyword',
+    'Associated Keywords',
     'First Discovered At',
     'Last Checked At',
+    'Last Seen At',
+    'Re-verified At',
   ];
 
-  const rows = list.map((c) => [
-    `"${(c.internalChannelId || c.channelId || '').replace(/"/g, '""')}"`,
-    `"${(c.youtubeChannelId || '').replace(/"/g, '""')}"`,
-    `"${(c.channelName || '').replace(/"/g, '""')}"`,
-    `"${(c.handle || '').replace(/"/g, '""')}"`,
-    `"${(c.channelUrl || '').replace(/"/g, '""')}"`,
-    `"${(c.country || 'Unknown').replace(/"/g, '""')}"`,
+  const escapeCsv = (val: unknown): string => {
+    if (val === undefined || val === null) return '""';
+    const str = String(val);
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return `"${str}"`;
+  };
+
+  const rows = creators.map((c) => [
+    escapeCsv(c.internalChannelId || c.channelId || c.id || ''),
+    escapeCsv(c.youtubeChannelId || c.channelId || ''),
+    escapeCsv(c.channelName || ''),
+    escapeCsv(c.handle || ''),
+    escapeCsv(c.channelUrl || ''),
+    escapeCsv(c.country || 'Unknown'),
     c.countryVerified ? 'Yes' : 'No',
-    `"${(c.countrySource || '').replace(/"/g, '""')}"`,
-    c.subscriberCount !== null && c.subscriberCount !== undefined ? c.subscriberCount : 'Not Disclosed',
+    escapeCsv(c.countrySource || ''),
+    escapeCsv(c.countryConfidence || ''),
+    c.subscriberCount !== null && c.subscriberCount !== undefined ? c.subscriberCount : '',
     c.subscriberCountVerified ? 'Yes' : 'No',
-    `"${(c.subscriberCountSource || 'none').replace(/"/g, '""')}"`,
-    c.averageViews !== null && c.averageViews !== undefined ? c.averageViews : 'Not Available',
+    escapeCsv(c.subscriberCountSource || ''),
+    escapeCsv(c.subscriberTier || ''),
+    c.averageViews !== null && c.averageViews !== undefined ? c.averageViews : '',
     c.averageViewsVerified ? 'Yes' : 'No',
-    `"${(c.publicBusinessEmail || 'Not found').replace(/"/g, '""')}"`,
+    c.recentAverageViews !== null && c.recentAverageViews !== undefined ? c.recentAverageViews : '',
+    c.totalViews !== null && c.totalViews !== undefined ? c.totalViews : '',
+    c.videoCount !== null && c.videoCount !== undefined ? c.videoCount : '',
+    escapeCsv((c.publicBusinessEmail || '').trim()),
     c.emailVerified ? 'Yes' : 'No',
-    `"${(c.emailSource || 'none').replace(/"/g, '""')}"`,
-    `"${(c.emailSourceUrl || '').replace(/"/g, '""')}"`,
-    c.opportunityScore || 50,
-    `"${(c.leadStatus || 'DISCOVERED').replace(/"/g, '""')}"`,
-    `"${(c.qualificationReasons || []).join('; ').replace(/"/g, '""')}"`,
-    `"${(c.recordValidationStatus || 'VALID').replace(/"/g, '""')}"`,
-    `"${c.reverifiedAt || 'Pending'}"`,
-    `"${c.firstDiscoveredAt}"`,
-    `"${c.lastCheckedAt}"`,
+    escapeCsv(c.emailSource || ''),
+    escapeCsv(c.emailSourceUrl || ''),
+    escapeCsv(c.language || 'English'),
+    escapeCsv(c.category || 'General'),
+    c.opportunityScore ?? 50,
+    escapeCsv(c.leadStatus || (c.isLead ? 'QUALIFIED' : 'DISCOVERED')),
+    c.isLead ? 'YES' : 'NO',
+    escapeCsv(c.qualificationStatus || ''),
+    escapeCsv(c.qualificationReason || ''),
+    escapeCsv(Array.isArray(c.qualificationReasons) ? c.qualificationReasons.join('; ') : ''),
+    escapeCsv(c.recordValidationStatus || 'VALID'),
+    escapeCsv(c.sampleVideoTitle || ''),
+    escapeCsv(c.sampleVideoUrl || ''),
+    escapeCsv(c.sourceKeyword || ''),
+    escapeCsv(Array.isArray(c.keywords) ? c.keywords.join('; ') : (Array.isArray(c.discoveredFromKeywords) ? c.discoveredFromKeywords.join('; ') : '')),
+    escapeCsv(c.firstDiscoveredAt || ''),
+    escapeCsv(c.lastCheckedAt || ''),
+    escapeCsv(c.lastSeenAt || ''),
+    escapeCsv(c.reverifiedAt || ''),
   ]);
 
-  const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-  res.setHeader('Content-Type', 'text/csv');
-  res.setHeader('Content-Disposition', `attachment; filename="verified_leads_export_${Date.now()}.csv"`);
+  const csvContent = [headers.map((h) => `"${h}"`).join(','), ...rows.map((r) => r.join(','))].join('\r\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filenamePrefix}_${Date.now()}.csv"`);
   res.send(csvContent);
+}
+
+// API: Export Leads or All Creators with Verified Data Columns (CSV, JSON)
+app.get('/api/discovery/export/leads', (req, res) => {
+  const { format = 'csv', leadOnly } = req.query;
+  let list = Array.from(creatorDatabase.values());
+
+  // If memory is empty, fallback to SQLite
+  if (list.length === 0) {
+    try {
+      const sqliteRows = listSqliteCreators({ limit: 100000 });
+      if (sqliteRows && sqliteRows.length > 0) {
+        list = sqliteRows.map((r) => ({
+          id: String(r.channel_id),
+          channelId: String(r.channel_id),
+          channelName: String(r.channel_name || ''),
+          channelUrl: String(r.channel_url || ''),
+          handle: r.handle || null,
+          country: String(r.country || 'Unknown'),
+          countryConfidence: 'High' as const,
+          countrySignals: [],
+          countryVerified: r.country_status === 'VERIFIED',
+          language: 'English',
+          subscriberCount: typeof r.subscriber_count === 'number' ? r.subscriber_count : null,
+          subscriberTier: 'General',
+          subscriberCountVerified: r.subscriber_status === 'VERIFIED',
+          totalViews: null,
+          videoCount: null,
+          averageViews: typeof r.view_count === 'number' ? r.view_count : null,
+          recentAverageViews: null,
+          averageViewsVerified: r.view_status === 'VERIFIED',
+          category: 'General',
+          publicBusinessEmail: r.business_email || null,
+          emailVerified: r.email_status === 'VERIFIED',
+          opportunityScore: 50,
+          opportunityReasons: [],
+          isLead: r.qualified === 1,
+          leadStatus: (r.qualified === 1 ? 'QUALIFIED' : 'DISCOVERED') as any,
+          qualificationReasons: [],
+          recordValidationStatus: 'VALID' as const,
+          firstDiscoveredAt: r.first_discovered_at || new Date().toISOString(),
+          lastCheckedAt: r.last_updated_at || r.last_seen_at || new Date().toISOString(),
+          lastSeenAt: r.last_seen_at,
+        })) as any;
+      }
+    } catch {}
+  }
+
+  // Filter by leadOnly only if explicitly requested as true
+  if (leadOnly === 'true' || leadOnly === '1') {
+    list = list.filter((c) => c.isLead);
+    return buildCreatorsExportResponse(list, String(format), 'qualified_leads_export', res);
+  }
+
+  return buildCreatorsExportResponse(list, String(format), 'worldwide_creators_export', res);
+});
+
+// API: Export ALL Creators (Direct dedicated endpoint)
+app.get(['/api/discovery/export/all', '/api/discovery/export/creators'], (req, res) => {
+  const { format = 'csv' } = req.query;
+  let list = Array.from(creatorDatabase.values());
+
+  if (list.length === 0) {
+    try {
+      const sqliteRows = listSqliteCreators({ limit: 100000 });
+      if (sqliteRows && sqliteRows.length > 0) {
+        list = sqliteRows.map((r) => ({
+          id: String(r.channel_id),
+          channelId: String(r.channel_id),
+          channelName: String(r.channel_name || ''),
+          channelUrl: String(r.channel_url || ''),
+          handle: r.handle || null,
+          country: String(r.country || 'Unknown'),
+          countryConfidence: 'High' as const,
+          countrySignals: [],
+          countryVerified: r.country_status === 'VERIFIED',
+          language: 'English',
+          subscriberCount: typeof r.subscriber_count === 'number' ? r.subscriber_count : null,
+          subscriberTier: 'General',
+          subscriberCountVerified: r.subscriber_status === 'VERIFIED',
+          totalViews: null,
+          videoCount: null,
+          averageViews: typeof r.view_count === 'number' ? r.view_count : null,
+          recentAverageViews: null,
+          averageViewsVerified: r.view_status === 'VERIFIED',
+          category: 'General',
+          publicBusinessEmail: r.business_email || null,
+          emailVerified: r.email_status === 'VERIFIED',
+          opportunityScore: 50,
+          opportunityReasons: [],
+          isLead: r.qualified === 1,
+          leadStatus: (r.qualified === 1 ? 'QUALIFIED' : 'DISCOVERED') as any,
+          qualificationReasons: [],
+          recordValidationStatus: 'VALID' as const,
+          firstDiscoveredAt: r.first_discovered_at || new Date().toISOString(),
+          lastCheckedAt: r.last_updated_at || r.last_seen_at || new Date().toISOString(),
+          lastSeenAt: r.last_seen_at,
+        })) as any;
+      }
+    } catch {}
+  }
+
+  return buildCreatorsExportResponse(list, String(format), 'complete_creators_export', res);
 });
 
 // ==========================================
@@ -5518,10 +7085,6 @@ function enrichDatasetWithLeadData(dataset: CsvDataset): CsvDataset {
   const graphChannels = Array.from(graphChannelsMap.values());
 
   dataset.items = dataset.items.map((item) => {
-    if (item.scrapingStatus && item.scrapingStatus !== 'NOT_SCRAPED') {
-      return item;
-    }
-
     const cleanUrl = (item.normalizedUrl || item.rawUrl || '').toLowerCase();
     const canId = (item.canonicalId || '').toLowerCase();
 
@@ -5540,21 +7103,8 @@ function enrichDatasetWithLeadData(dataset: CsvDataset): CsvDataset {
       );
     });
 
-    if (matchedCreator) {
-      return {
-        ...item,
-        channelId: matchedCreator.internalChannelId || matchedCreator.channelId,
-        leadId: matchedCreator.id,
-        scrapingStatus: matchedCreator.isLead ? 'QUALIFIED_LEAD' : 'DISCOVERED',
-        verificationStatus: matchedCreator.emailVerified ? 'VERIFIED' : 'PARTIALLY_VERIFIED',
-        opportunityScore: matchedCreator.opportunityScore,
-        channelName: item.channelName || matchedCreator.channelName,
-        contactEmail: item.contactEmail || matchedCreator.publicBusinessEmail || undefined,
-      };
-    }
-
     // Check graphChannelsMap
-    const matchedGraph = graphChannels.find((g) => {
+    const matchedGraph = !matchedCreator ? graphChannels.find((g) => {
       const gUrl = (g.channelUrl || '').toLowerCase();
       const gHandle = (g.handle || '').toLowerCase();
       const gChanId = (g.channelId || '').toLowerCase();
@@ -5566,7 +7116,73 @@ function enrichDatasetWithLeadData(dataset: CsvDataset): CsvDataset {
         (gChanId && (canId === gChanId || cleanUrl.includes(gChanId))) ||
         (gYtId && (canId === gYtId || cleanUrl.includes(gYtId)))
       );
-    });
+    }) : null;
+
+    let subCount = item.subscriberCount;
+    let subVerified = item.subscriberCountVerified;
+    let subSource = item.subscriberCountSource;
+
+    if (subCount === undefined || subCount === null) {
+      if (matchedCreator && typeof matchedCreator.subscriberCount === 'number') {
+        subCount = matchedCreator.subscriberCount;
+        subVerified = matchedCreator.subscriberCountVerified ?? true;
+        subSource = matchedCreator.subscriberCountSource || 'verified_database';
+      } else if (matchedGraph && typeof matchedGraph.subscriberCount === 'number') {
+        subCount = matchedGraph.subscriberCount;
+        subVerified = (matchedGraph as any).subscriberCountVerified ?? true;
+        subSource = (matchedGraph as any).subscriberCountSource || 'discovery_graph';
+      } else if (item.subscribers) {
+        const parsed = parseSubscriberCount(String(item.subscribers));
+        if (parsed !== null && !isNaN(parsed)) {
+          subCount = parsed;
+          subVerified = true;
+          subSource = 'source_spreadsheet';
+        }
+      }
+    }
+
+    let subStatus: 'QUALIFIED' | 'BELOW_THRESHOLD' | 'UNKNOWN' = 'UNKNOWN';
+    let subRejection: string | undefined = undefined;
+
+    if (subCount !== null && subCount !== undefined && !isNaN(subCount)) {
+      if (subCount >= 1000) {
+        subStatus = 'QUALIFIED';
+      } else {
+        subStatus = 'BELOW_THRESHOLD';
+        subRejection = `REJECTED — BELOW SUBSCRIBER THRESHOLD (${subCount.toLocaleString()} subscribers < 1,000)`;
+      }
+    } else {
+      subStatus = 'UNKNOWN';
+      subRejection = 'SUBSCRIBER COUNT UNKNOWN';
+    }
+
+    let rejectionReason = item.isDuplicate
+      ? (item.invalidReason || `Duplicate URL: Matches Row #${item.duplicateOfRow}`)
+      : subStatus !== 'QUALIFIED'
+      ? subRejection
+      : undefined;
+
+    if (item.isValidUrl === false || item.status === 'INVALID') {
+      rejectionReason = item.invalidReason || 'Invalid URL';
+    }
+
+    if (matchedCreator) {
+      return {
+        ...item,
+        channelId: matchedCreator.internalChannelId || matchedCreator.channelId,
+        leadId: matchedCreator.id,
+        scrapingStatus: matchedCreator.isLead ? 'QUALIFIED_LEAD' : 'DISCOVERED',
+        verificationStatus: matchedCreator.emailVerified ? 'VERIFIED' : 'PARTIALLY_VERIFIED',
+        opportunityScore: matchedCreator.opportunityScore,
+        channelName: item.channelName || matchedCreator.channelName,
+        contactEmail: item.contactEmail || matchedCreator.publicBusinessEmail || undefined,
+        subscriberCount: subCount,
+        subscriberCountVerified: subVerified,
+        subscriberCountSource: subSource,
+        subscriberStatus: subStatus,
+        rejectionReason,
+      };
+    }
 
     if (matchedGraph) {
       return {
@@ -5576,14 +7192,91 @@ function enrichDatasetWithLeadData(dataset: CsvDataset): CsvDataset {
         verificationStatus: matchedGraph.email ? 'VERIFIED' : 'PARTIALLY_VERIFIED',
         channelName: item.channelName || matchedGraph.channelName,
         contactEmail: item.contactEmail || matchedGraph.email || undefined,
+        subscriberCount: subCount,
+        subscriberCountVerified: subVerified,
+        subscriberCountSource: subSource,
+        subscriberStatus: subStatus,
+        rejectionReason,
       };
     }
 
-    return item;
+    return {
+      ...item,
+      subscriberCount: subCount,
+      subscriberCountVerified: subVerified,
+      subscriberCountSource: subSource,
+      subscriberStatus: subStatus,
+      rejectionReason,
+    };
   });
+
+  const valid = dataset.items.filter((it) => it.isValidUrl !== false && it.status !== 'INVALID').length;
+  const invalid = dataset.items.length - valid;
+  const duplicates = dataset.items.filter((it) => it.isDuplicate === true).length;
+  const under1k = dataset.items.filter((it) => !it.isDuplicate && (it.isValidUrl !== false && it.status !== 'INVALID') && it.subscriberStatus === 'BELOW_THRESHOLD').length;
+  const unknownSubs = dataset.items.filter((it) => !it.isDuplicate && (it.isValidUrl !== false && it.status !== 'INVALID') && it.subscriberStatus === 'UNKNOWN').length;
+  const qualified = dataset.items.filter((it) => !it.isDuplicate && (it.isValidUrl !== false && it.status !== 'INVALID') && it.subscriberStatus === 'QUALIFIED').length;
+  const openable = qualified;
+  const remaining = dataset.items.filter((it) => !it.isDuplicate && (it.isValidUrl !== false && it.status !== 'INVALID') && it.subscriberStatus === 'QUALIFIED' && it.status === 'PENDING').length;
+
+  dataset.totalRows = dataset.totalRows || dataset.items.length;
+  dataset.totalUrls = valid;
+  dataset.validUrls = valid;
+  dataset.uniqueUrls = valid - duplicates;
+  dataset.duplicateUrls = duplicates;
+  dataset.invalidUrls = invalid;
+  dataset.under1kSubsCount = under1k;
+  dataset.unknownSubsCount = unknownSubs;
+  dataset.qualifiedSubsCount = qualified;
+  dataset.openableCount = openable;
+  dataset.remainingCount = remaining;
 
   return dataset;
 }
+
+// 0. POST fetch Google Sheet CSV export proxy
+app.post('/api/fetch-google-sheet', async (req, res) => {
+  try {
+    const { url } = req.body;
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ success: false, error: 'Google Sheets URL is required' });
+    }
+
+    let exportUrl = url.trim();
+    if (exportUrl.includes('docs.google.com/spreadsheets/d/')) {
+      const idMatch = exportUrl.match(/\/d\/(?:e\/)?([a-zA-Z0-9-_]+)/);
+      const gidMatch = exportUrl.match(/[?#&]gid=([0-9]+)/);
+      if (idMatch && idMatch[1]) {
+        const sheetId = idMatch[1];
+        const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+        if (exportUrl.includes('/pub') || exportUrl.includes('/d/e/')) {
+          exportUrl = `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=csv${gidParam}`;
+        } else {
+          exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gidParam}`;
+        }
+      }
+    }
+
+    const response = await fetch(exportUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      },
+    });
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        success: false,
+        error: `Failed to fetch Google Sheet (${response.status} ${response.statusText}). Ensure sheet sharing is set to "Anyone with the link can view".`,
+      });
+    }
+
+    const csvText = await response.text();
+    return res.json({ success: true, csvText, totalLength: csvText.length });
+  } catch (err: any) {
+    console.error('Error fetching Google Sheet proxy:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Server error fetching Google Sheet' });
+  }
+});
 
 // 1. GET all CSV datasets
 app.get('/api/csv-datasets', (_req, res) => {
@@ -5654,14 +7347,21 @@ app.post('/api/csv-datasets/save', (req, res) => {
     const openedCount = combinedItems.filter((i) => i.status === 'OPENED').length;
     const failedCount = combinedItems.filter((i) => i.status === 'FAILED').length;
     const skippedCount = combinedItems.filter((i) => i.status === 'SKIPPED').length;
-    const remainingCount = combinedItems.length - (openedCount + failedCount + skippedCount);
+    const invalidCount = combinedItems.filter((i) => i.status === 'INVALID' || i.isValidUrl === false).length;
+    const validCount = combinedItems.length - invalidCount;
+    const duplicateCount = combinedItems.filter((i) => i.isDuplicate === true).length;
+    const uniqueCount = validCount - duplicateCount;
+    const remainingCount = combinedItems.filter((i) => i.status === 'PENDING' && i.isValidUrl !== false).length;
 
     finalDataset = {
       ...existing,
       updatedAt: new Date().toISOString(),
       totalRows: combinedItems.length,
-      totalUrls: combinedItems.length,
-      validUrls: combinedItems.length,
+      totalUrls: validCount,
+      validUrls: validCount,
+      uniqueUrls: uniqueCount,
+      duplicateUrls: duplicateCount,
+      invalidUrls: invalidCount,
       openedCount,
       failedCount,
       skippedCount,
@@ -5674,14 +7374,21 @@ app.post('/api/csv-datasets/save', (req, res) => {
     const opened = items.filter((i: CsvDatasetUrlRecord) => i.status === 'OPENED').length;
     const failed = items.filter((i: CsvDatasetUrlRecord) => i.status === 'FAILED').length;
     const skipped = items.filter((i: CsvDatasetUrlRecord) => i.status === 'SKIPPED').length;
-    const remaining = items.length - (opened + failed + skipped);
+    const invalid = items.filter((i: CsvDatasetUrlRecord) => i.status === 'INVALID' || i.isValidUrl === false).length;
+    const valid = items.length - invalid;
+    const duplicates = items.filter((i: CsvDatasetUrlRecord) => i.isDuplicate === true).length;
+    const unique = valid - duplicates;
+    const remaining = items.filter((i: CsvDatasetUrlRecord) => i.status === 'PENDING' && i.isValidUrl !== false).length;
 
     finalDataset = {
       ...finalDataset,
       updatedAt: new Date().toISOString(),
-      totalRows: items.length,
-      totalUrls: items.length,
-      validUrls: items.length,
+      totalRows: finalDataset.totalRows || items.length,
+      totalUrls: valid,
+      validUrls: valid,
+      uniqueUrls: unique,
+      duplicateUrls: duplicates,
+      invalidUrls: invalid,
       openedCount: opened,
       failedCount: failed,
       skippedCount: skipped,
@@ -5726,8 +7433,18 @@ app.post('/api/csv-datasets/:id/update-urls', (req, res) => {
   const opened = dataset.items.filter((i) => i.status === 'OPENED').length;
   const failed = dataset.items.filter((i) => i.status === 'FAILED').length;
   const skipped = dataset.items.filter((i) => i.status === 'SKIPPED').length;
-  const remaining = dataset.items.length - (opened + failed + skipped);
+  const invalid = dataset.items.filter((i) => i.status === 'INVALID' || i.isValidUrl === false).length;
+  const valid = dataset.items.length - invalid;
+  const duplicates = dataset.items.filter((i) => i.isDuplicate === true).length;
+  const unique = valid - duplicates;
+  const remaining = dataset.items.filter((i) => i.status === 'PENDING' && i.isValidUrl !== false).length;
 
+  dataset.totalRows = dataset.totalRows || dataset.items.length;
+  dataset.totalUrls = valid;
+  dataset.validUrls = valid;
+  dataset.uniqueUrls = unique;
+  dataset.duplicateUrls = duplicates;
+  dataset.invalidUrls = invalid;
   dataset.openedCount = opened;
   dataset.failedCount = failed;
   dataset.skippedCount = skipped;
@@ -5824,13 +7541,82 @@ app.post('/api/csv-datasets/:id/sync-leads', (req, res) => {
   res.json({ success: true, dataset: enriched, matchedCount });
 });
 
+// 10. POST resolve subscribers via YouTube Data API v3 or channel page resolver
+app.post('/api/csv-datasets/:id/resolve-subscribers', async (req, res) => {
+  const { id } = req.params;
+  const dataset = csvDatasetsMap.get(id);
+  if (!dataset) {
+    return res.status(404).json({ success: false, error: 'Dataset not found' });
+  }
+
+  // 1. First enrich from existing verified leads & database
+  let enriched = enrichDatasetWithLeadData(dataset);
+
+  // 2. Identify channels still with unknown subscriber count
+  const unknownItems = enriched.items.filter(
+    (it) => it.isValidUrl !== false && it.status !== 'INVALID' && it.subscriberStatus === 'UNKNOWN'
+  );
+
+  let resolvedCount = 0;
+  const apiKey = getYouTubeApiKey();
+
+  // If YouTube Data API v3 key is available, batch fetch channel stats via channels.list -> statistics.subscriberCount
+  if (apiKey && unknownItems.length > 0) {
+    const channelIdsToFetch = unknownItems
+      .map((it) => it.canonicalId || '')
+      .filter((cid) => cid.startsWith('UC'));
+
+    if (channelIdsToFetch.length > 0) {
+      try {
+        const apiRes = await fetchChannelsDetailsApi(channelIdsToFetch);
+        if (apiRes.success && apiRes.channels.size > 0) {
+          enriched.items = enriched.items.map((item) => {
+            const cid = item.canonicalId;
+            if (cid && apiRes.channels.has(cid)) {
+              const details = apiRes.channels.get(cid)!;
+              if (details.subscriberCount !== null && !isNaN(details.subscriberCount)) {
+                resolvedCount++;
+                const status = details.subscriberCount >= 1000 ? 'QUALIFIED' : 'BELOW_THRESHOLD';
+                const rejection = status === 'BELOW_THRESHOLD'
+                  ? `REJECTED — BELOW SUBSCRIBER THRESHOLD (${details.subscriberCount.toLocaleString()} < 1,000)`
+                  : undefined;
+                return {
+                  ...item,
+                  subscriberCount: details.subscriberCount,
+                  subscriberCountVerified: true,
+                  subscriberCountSource: 'youtube_data_api_v3',
+                  subscriberStatus: status,
+                  rejectionReason: item.isDuplicate ? item.invalidReason : rejection,
+                };
+              }
+            }
+            return item;
+          });
+        }
+      } catch (err) {
+        console.warn('Error resolving subscribers via YouTube API:', err);
+      }
+    }
+  }
+
+  // Recalculate metrics
+  enriched = enrichDatasetWithLeadData(enriched);
+  csvDatasetsMap.set(id, enriched);
+  saveCsvDatasetsToDisk();
+
+  addLog(`Subscriber resolution finished for "${enriched.name}": resolved ${resolvedCount} channels.`, 'info');
+  res.json({ success: true, dataset: enriched, resolvedCount });
+});
+
 // Helper Generators for Standalone Local Browser Agent
 function buildLocalAgentScript(serverUrl: string): string {
   try {
+    const rootPath = path.join(process.cwd(), "local_agent.js");
     const templatePath = path.join(process.cwd(), "public", "local-agent", "local_agent.js");
-    if (fs.existsSync(templatePath)) {
-      const template = fs.readFileSync(templatePath, "utf8");
-      return template.replace(/let SERVER_URL = '[^']*';/, "let SERVER_URL = '" + serverUrl + "';");
+    const targetPath = fs.existsSync(rootPath) ? rootPath : templatePath;
+    if (fs.existsSync(targetPath)) {
+      const template = fs.readFileSync(targetPath, "utf8");
+      return template.replace(/const DEFAULT_REMOTE_SERVER = '[^']*';/, "const DEFAULT_REMOTE_SERVER = '" + serverUrl + "';");
     }
   } catch (err) {}
 
@@ -5917,6 +7703,7 @@ function buildLocalAgentConfigJson(serverUrl: string): string {
     {
       serverUrl,
       workersCount: engineSettings.maxWorkers,
+      workers: engineSettings.maxWorkers,
       browserMode: engineSettings.browserMode
     },
     null,
@@ -5925,7 +7712,7 @@ function buildLocalAgentConfigJson(serverUrl: string): string {
 }
 
 // API: Download Standalone Local Agent Script
-app.get('/api/discovery/local-agent.js', (req, res) => {
+app.get(['/api/discovery/local-agent.js', '/api/discovery/local_agent.js'], (req, res) => {
   const host = req.headers.host || 'localhost:3000';
   const protocol = req.headers['x-forwarded-proto'] || 'http';
   const serverUrl = `${protocol}://${host}`;
@@ -5933,6 +7720,20 @@ app.get('/api/discovery/local-agent.js', (req, res) => {
   res.setHeader('Content-Type', 'application/javascript');
   res.setHeader('Content-Disposition', 'attachment; filename="local_agent.js"');
   res.send(buildLocalAgentScript(serverUrl));
+});
+
+// API: Download Standalone SQLite Leads DB Module
+app.get(['/api/discovery/sqlite_leads_db.js', '/api/discovery/sqlite-leads-db.js'], (_req, res) => {
+  const rootPath = path.join(process.cwd(), 'sqlite_leads_db.js');
+  const publicPath = path.join(process.cwd(), 'public', 'local-agent', 'sqlite_leads_db.js');
+  const filePath = fs.existsSync(rootPath) ? rootPath : publicPath;
+  if (fs.existsSync(filePath)) {
+    res.setHeader('Content-Type', 'application/javascript');
+    res.setHeader('Content-Disposition', 'attachment; filename="sqlite_leads_db.js"');
+    res.sendFile(filePath);
+  } else {
+    res.status(404).send('File not found');
+  }
 });
 
 // API: Download Local Agent Package JSON
@@ -5962,6 +7763,15 @@ app.get(['/api/discovery/download-local-agent-zip', '/api/discovery/local-agent-
 
     const zip = new JSZip();
     zip.file("local_agent.js", buildLocalAgentScript(serverUrl));
+
+    // Include sqlite_leads_db.js alongside local_agent.js in the worker package
+    const rootSqlitePath = path.join(process.cwd(), "sqlite_leads_db.js");
+    const publicSqlitePath = path.join(process.cwd(), "public", "local-agent", "sqlite_leads_db.js");
+    const sqlitePath = fs.existsSync(rootSqlitePath) ? rootSqlitePath : publicSqlitePath;
+    if (fs.existsSync(sqlitePath)) {
+      zip.file("sqlite_leads_db.js", fs.readFileSync(sqlitePath, "utf8"));
+    }
+
     zip.file("package.json", buildLocalAgentPackageJson());
     zip.file("README.md", buildLocalAgentReadme(serverUrl));
     zip.file("config.json", buildLocalAgentConfigJson(serverUrl));
@@ -5996,8 +7806,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`YouTube Link Scraper Server running on http://0.0.0.0:${PORT}`);
+  });
+
+  // High-Capacity Server Connection Tuning for Cloud Run & Multi-Worker Fleets
+  server.keepAliveTimeout = 65000; // > GFE 60-65s proxy idle timeout
+  server.headersTimeout = 66000;   // Must exceed keepAliveTimeout to prevent premature drops
+  server.requestTimeout = 300000;  // 5 minutes request timeout
+  server.maxHeadersCount = 200;
+  server.maxConnections = 2048;    // High concurrent socket capacity
+  server.on('connection', (socket) => {
+    socket.setNoDelay(true);       // Disable Nagle's algorithm for sub-millisecond dispatch
   });
 }
 

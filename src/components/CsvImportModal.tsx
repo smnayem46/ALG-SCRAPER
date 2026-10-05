@@ -99,6 +99,17 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         return;
       }
 
+      const validItems = items.filter((it) => it.isValidUrl !== false && it.status !== 'INVALID');
+      const invalidItems = items.filter((it) => it.isValidUrl === false || it.status === 'INVALID');
+      const duplicateItems = items.filter((it) => it.isDuplicate === true);
+      const uniqueValidCount = validItems.length - duplicateItems.length;
+
+      // Filter pipeline: valid -> not duplicate -> check subscribers
+      const under1kItems = validItems.filter((it) => !it.isDuplicate && it.subscriberStatus === 'BELOW_THRESHOLD');
+      const unknownSubsItems = validItems.filter((it) => !it.isDuplicate && it.subscriberStatus === 'UNKNOWN');
+      const qualifiedItems = validItems.filter((it) => !it.isDuplicate && it.subscriberStatus === 'QUALIFIED');
+      const openableCount = qualifiedItems.length;
+
       const finalName = (datasetName.trim() || sourceName).replace(/\.[^/.]+$/, '') + '.csv';
 
       const dataset: CsvDataset = {
@@ -108,11 +119,18 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         importedAt: now,
         updatedAt: now,
         headers,
-        totalRows: items.length,
-        totalUrls: items.length,
-        validUrls: items.length,
+        totalRows: items.length, // Complete source rows (e.g. 2949)
+        totalUrls: validItems.length, // Valid YouTube URLs (e.g. 2934)
+        validUrls: validItems.length,
+        uniqueUrls: uniqueValidCount,
+        duplicateUrls: duplicateItems.length,
+        invalidUrls: invalidItems.length, // Non-openable / missing URLs (e.g. 15)
+        under1kSubsCount: under1kItems.length,
+        unknownSubsCount: unknownSubsItems.length,
+        qualifiedSubsCount: qualifiedItems.length,
+        openableCount, // Qualified open queue count
         openedCount: 0,
-        remainingCount: items.length,
+        remainingCount: openableCount, // Remaining openable channels
         failedCount: 0,
         skippedCount: 0,
         status: 'PENDING',
@@ -122,11 +140,11 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         delayMs: 600,
         urlColumnIndex: urlColIdx,
         contentHash,
-        items,
+        items, // Retains ALL source rows without deletion
       };
 
       // Check for duplicate dataset
-      const sampleUrls = items.slice(0, 5).map((it) => it.normalizedUrl);
+      const sampleUrls = validItems.slice(0, 5).map((it) => it.normalizedUrl);
       const dupCheck = await checkDuplicateDataset(finalName, contentHash, sampleUrls);
 
       setIsLoading(false);
@@ -160,25 +178,58 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       return;
     }
 
-    let exportUrl = googleSheetsUrl.trim();
-    // Convert standard Google Sheets URL to CSV Export URL
-    if (exportUrl.includes('docs.google.com/spreadsheets/d/')) {
-      const idMatch = exportUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-      if (idMatch && idMatch[1]) {
-        const sheetId = idMatch[1];
-        exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv`;
-      }
-    }
-
     setIsLoading(true);
     setErrorMessage('');
 
+    const inputUrl = googleSheetsUrl.trim();
+
     try {
-      const res = await fetch(exportUrl);
-      if (!res.ok) {
-        throw new Error('Could not fetch Google Sheet. Ensure sheet is set to "Anyone with the link can view".');
+      // 1. Try server proxy first (avoids CORS restrictions and handles complete file download)
+      let csvText = '';
+      try {
+        const proxyRes = await fetch('/api/fetch-google-sheet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: inputUrl }),
+        });
+        if (proxyRes.ok) {
+          const proxyData = await proxyRes.json();
+          if (proxyData.success && proxyData.csvText) {
+            csvText = proxyData.csvText;
+          }
+        }
+      } catch (proxyErr) {
+        console.warn('Google Sheets proxy request failed, trying direct browser fetch:', proxyErr);
       }
-      const csvText = await res.text();
+
+      // 2. Fallback to direct client fetch if server proxy was not available
+      if (!csvText) {
+        let exportUrl = inputUrl;
+        if (exportUrl.includes('docs.google.com/spreadsheets/d/')) {
+          const idMatch = exportUrl.match(/\/d\/(?:e\/)?([a-zA-Z0-9-_]+)/);
+          const gidMatch = exportUrl.match(/[?#&]gid=([0-9]+)/);
+          if (idMatch && idMatch[1]) {
+            const sheetId = idMatch[1];
+            const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+            if (exportUrl.includes('/pub') || exportUrl.includes('/d/e/')) {
+              exportUrl = `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=csv${gidParam}`;
+            } else {
+              exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gidParam}`;
+            }
+          }
+        }
+
+        const res = await fetch(exportUrl);
+        if (!res.ok) {
+          throw new Error('Could not fetch Google Sheet. Ensure sheet sharing is set to "Anyone with the link can view".');
+        }
+        csvText = await res.text();
+      }
+
+      if (!csvText.trim()) {
+        throw new Error('Downloaded Google Sheet is empty.');
+      }
+
       await processImport(csvText, 'Google Sheets Import', 'google_sheets');
     } catch (err: any) {
       setIsLoading(false);

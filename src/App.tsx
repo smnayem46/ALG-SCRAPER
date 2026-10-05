@@ -251,6 +251,13 @@ export default function App() {
     );
   };
 
+  const handleSelectCount = (count: number) => {
+    const targetIds = new Set(filteredVideos.slice(0, count).map((v) => v.id));
+    setVideos((prev) =>
+      prev.map((v) => ({ ...v, selected: targetIds.has(v.id) }))
+    );
+  };
+
   const handleRemoveVideo = (id: string) => {
     setVideos((prev) => prev.filter((v) => v.id !== id));
   };
@@ -269,6 +276,7 @@ export default function App() {
       maxViews: Infinity,
       searchKeyword: '',
       selectedNiche: 'All',
+      excludePreviouslyScraped: false,
     });
     addLog('filter', 'Filters Reset', 'Reset all date, English language, live stream, and tier filters to defaults.');
   };
@@ -371,6 +379,7 @@ export default function App() {
               allFilteredVideos={filteredVideos}
               onToggleSelectAll={handleToggleSelectAll}
               isAllSelected={isAllSelected}
+              onSelectCount={handleSelectCount}
             />
 
             {/* Dedicated CSV & Google Sheets Import / Batch Tab Opener Section */}

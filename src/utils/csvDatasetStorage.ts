@@ -165,8 +165,28 @@ export async function saveOrUpdateCsvDataset(
   const opened = preparedDataset.items.filter((i) => i.status === 'OPENED').length;
   const failed = preparedDataset.items.filter((i) => i.status === 'FAILED').length;
   const skipped = preparedDataset.items.filter((i) => i.status === 'SKIPPED').length;
-  const remaining = preparedDataset.items.length - (opened + failed + skipped);
+  const invalid = preparedDataset.items.filter((i) => i.status === 'INVALID' || i.isValidUrl === false).length;
+  const valid = preparedDataset.items.length - invalid;
+  const duplicates = preparedDataset.items.filter((i) => i.isDuplicate === true).length;
+  const unique = valid - duplicates;
 
+  // Real subscriber threshold accounting
+  const under1k = preparedDataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'BELOW_THRESHOLD').length;
+  const unknownSubs = preparedDataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'UNKNOWN').length;
+  const qualified = preparedDataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'QUALIFIED').length;
+  const openable = qualified;
+  const remaining = preparedDataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'QUALIFIED' && i.status === 'PENDING').length;
+
+  preparedDataset.totalRows = preparedDataset.totalRows || preparedDataset.items.length;
+  preparedDataset.totalUrls = valid;
+  preparedDataset.validUrls = valid;
+  preparedDataset.uniqueUrls = unique;
+  preparedDataset.duplicateUrls = duplicates;
+  preparedDataset.invalidUrls = invalid;
+  preparedDataset.under1kSubsCount = under1k;
+  preparedDataset.unknownSubsCount = unknownSubs;
+  preparedDataset.qualifiedSubsCount = qualified;
+  preparedDataset.openableCount = openable;
   preparedDataset.openedCount = opened;
   preparedDataset.failedCount = failed;
   preparedDataset.skippedCount = skipped;
@@ -233,8 +253,27 @@ export async function updateCsvUrlStatuses(
   const opened = dataset.items.filter((i) => i.status === 'OPENED').length;
   const failed = dataset.items.filter((i) => i.status === 'FAILED').length;
   const skipped = dataset.items.filter((i) => i.status === 'SKIPPED').length;
-  const remaining = dataset.items.length - (opened + failed + skipped);
+  const invalid = dataset.items.filter((i) => i.status === 'INVALID' || i.isValidUrl === false).length;
+  const valid = dataset.items.length - invalid;
+  const duplicates = dataset.items.filter((i) => i.isDuplicate === true).length;
+  const unique = valid - duplicates;
 
+  const under1k = dataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'BELOW_THRESHOLD').length;
+  const unknownSubs = dataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'UNKNOWN').length;
+  const qualified = dataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'QUALIFIED').length;
+  const openable = qualified;
+  const remaining = dataset.items.filter((i) => !i.isDuplicate && (i.isValidUrl !== false && i.status !== 'INVALID') && i.subscriberStatus === 'QUALIFIED' && i.status === 'PENDING').length;
+
+  dataset.totalRows = dataset.totalRows || dataset.items.length;
+  dataset.totalUrls = valid;
+  dataset.validUrls = valid;
+  dataset.uniqueUrls = unique;
+  dataset.duplicateUrls = duplicates;
+  dataset.invalidUrls = invalid;
+  dataset.under1kSubsCount = under1k;
+  dataset.unknownSubsCount = unknownSubs;
+  dataset.qualifiedSubsCount = qualified;
+  dataset.openableCount = openable;
   dataset.openedCount = opened;
   dataset.failedCount = failed;
   dataset.skippedCount = skipped;

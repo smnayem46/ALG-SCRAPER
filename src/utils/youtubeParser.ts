@@ -65,6 +65,141 @@ export function formatViewCount(views: number): string {
   return `${views} views`;
 }
 
+export function parseSubscriberCount(text: string | null | undefined): number | null {
+  if (!text || typeof text !== 'string') return null;
+  const t = text.trim();
+  if (!t || t === 'NOT FOUND') return null;
+  if (/no\s+(?:subscribers|abonnenten|abonn[eé]s)/i.test(t)) return 0;
+
+  if (/\b(?:videos?|views?|aufrufe|vues|visualizaciones)\b/i.test(t) && !/\b(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(t)) {
+    return null;
+  }
+
+  const subRegex = /([\d.,]+)\s*([KMBkmb])?\s*(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)/i;
+  const subMatch = t.match(subRegex);
+
+  let rawNum = '';
+  let unit = '';
+
+  if (subMatch) {
+    rawNum = subMatch[1];
+    unit = (subMatch[2] || '').toUpperCase();
+  } else {
+    const directMatch = t.match(/^([\d.,]+)\s*([KMBkmb])?$/i);
+    if (directMatch) {
+      rawNum = directMatch[1];
+      unit = (directMatch[2] || '').toUpperCase();
+    } else {
+      const multiMatch = t.match(/([\d.,]+)\s*([KMBkmb])\b/i);
+      if (multiMatch) {
+        rawNum = multiMatch[1];
+        unit = multiMatch[2].toUpperCase();
+      } else {
+        const pureMatch = t.match(/^\D*([\d.,]+)\D*$/);
+        if (pureMatch && !/\b(?:videos?|views?|aufrufe)\b/i.test(t)) {
+          rawNum = pureMatch[1];
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+
+  if (!rawNum) return null;
+
+  let numStr = rawNum;
+  if (unit) {
+    numStr = numStr.replace(',', '.');
+  } else {
+    if (numStr.includes(',') && numStr.includes('.')) {
+      if (numStr.indexOf(',') < numStr.indexOf('.')) {
+        numStr = numStr.replace(/,/g, '');
+      } else {
+        numStr = numStr.replace(/\./g, '').replace(',', '.');
+      }
+    } else if (numStr.includes(',')) {
+      if ((numStr.match(/,/g) || []).length > 1) {
+        numStr = numStr.replace(/,/g, '');
+      } else {
+        const parts = numStr.split(',');
+        if (parts[1].length === 3) {
+          numStr = parts[0] + parts[1];
+        } else {
+          numStr = parts[0] + '.' + parts[1];
+        }
+      }
+    } else if (numStr.includes('.')) {
+      if ((numStr.match(/\./g) || []).length > 1) {
+        numStr = numStr.replace(/\./g, '');
+      } else {
+        const parts = numStr.split('.');
+        if (parts[1].length === 3) {
+          numStr = parts[0] + parts[1];
+        }
+      }
+    }
+  }
+
+  const numeric = parseFloat(numStr);
+  if (isNaN(numeric)) return null;
+
+  let multiplier = 1;
+  if (unit === 'K') multiplier = 1000;
+  else if (unit === 'M') multiplier = 1000000;
+  else if (unit === 'B') multiplier = 1000000000;
+
+  return Math.round(numeric * multiplier);
+}
+
+export function parseViewCount(text: string | null | undefined): number | null {
+  if (!text || typeof text !== 'string') return null;
+  const t = text.trim();
+  if (!t || t === 'NOT FOUND') return null;
+  if (/no\s+(?:views|aufrufe|vues)/i.test(t)) return 0;
+
+  const viewMatch = t.match(/([\d.,]+)\s*([KMBkmb])?\s*(?:views?|aufrufe|vues|visualizaciones|reproducciones)/i);
+  let rawNum = '';
+  let unit = '';
+
+  if (viewMatch) {
+    rawNum = viewMatch[1];
+    unit = (viewMatch[2] || '').toUpperCase();
+  } else {
+    const directMatch = t.match(/^([\d.,]+)\s*([KMBkmb])?$/i);
+    if (directMatch) {
+      rawNum = directMatch[1];
+      unit = (directMatch[2] || '').toUpperCase();
+    } else {
+      const multiMatch = t.match(/([\d.,]+)\s*([KMBkmb])\b/i);
+      if (multiMatch) {
+        rawNum = multiMatch[1];
+        unit = multiMatch[2].toUpperCase();
+      } else {
+        const pureDigits = t.replace(/[^0-9]/g, '');
+        return pureDigits ? parseInt(pureDigits, 10) : null;
+      }
+    }
+  }
+
+  if (!rawNum) return null;
+  let numStr = rawNum;
+  if (unit) {
+    numStr = numStr.replace(',', '.');
+  } else {
+    numStr = numStr.replace(/,/g, '');
+  }
+
+  const numeric = parseFloat(numStr);
+  if (isNaN(numeric)) return null;
+
+  let multiplier = 1;
+  if (unit === 'K') multiplier = 1000;
+  else if (unit === 'M') multiplier = 1000000;
+  else if (unit === 'B') multiplier = 1000000000;
+
+  return Math.round(numeric * multiplier);
+}
+
 export function extractVideoId(url: string): string | null {
   if (!url) return null;
   const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=|shorts\/|live\/)([^#&?]*).*/;

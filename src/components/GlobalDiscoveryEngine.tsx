@@ -38,6 +38,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   GitFork,
+  Loader2,
+  Sparkles,
+  Bot,
+  MessageSquare,
+  Radio,
+  Layers,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react';
 import {
   DiscoveryKeyword,
@@ -52,7 +60,19 @@ import {
 import { RecommendationGraphView } from './RecommendationGraphView';
 import { DataAuditDashboard } from './DataAuditDashboard';
 import { TestScrapeModal } from './TestScrapeModal';
+import { GeminiChatbot } from './GeminiChatbot';
+import { ScrapingHud } from './ScrapingHud';
 import { safeFetchJson } from '../utils/api';
+import { getAccessToken, googleSignIn } from '../lib/googleAuth';
+import {
+  fetchAllStoredCreators,
+  generateCompleteCreatorsCsv,
+  generateCompleteCreatorsTsv,
+  triggerCsvDownload,
+  triggerJsonDownload,
+  exportCreatorsToGoogleSheet,
+  COMPLETE_CREATOR_EXPORT_HEADERS,
+} from '../services/completeDatasetExporter';
 
 interface GlobalDiscoveryEngineProps {
   onImportToWorkspace?: (creators: DiscoveryCreator[]) => void;
@@ -114,7 +134,11 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
     | 'workers'
     | 'activity'
     | 'settings'
+    | 'gemini_copilot'
   >('overview');
+
+  const [isChatDrawerOpen, setIsChatDrawerOpen] = useState(false);
+  const [chatSelectedCreator, setChatSelectedCreator] = useState<any>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [channelViewMode, setChannelViewMode] = useState<'cards' | 'table'>('cards');
@@ -124,13 +148,14 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
 
   // Engine Stats State
   const [stats, setStats] = useState<EngineStats>({
-    status: 'RUNNING',
-    effectiveState: 'WAITING_FOR_WORKER',
+    status: 'IDLE',
+    effectiveState: 'IDLE',
+    mode: 'HYBRID',
     browserMode: 'live',
     maxWorkers: 8,
     activeWorkers: 0,
     activeSearches: 0,
-    queuedKeywords: 12,
+    queuedKeywords: 0,
     completedKeywords: 0,
     channelsDiscovered: 0,
     qualifiedLeads: 0,
@@ -192,6 +217,178 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
   // Worker Pool Count Control State
   const [desiredWorkers, setDesiredWorkers] = useState<number>(8);
   const [isApplyingWorkers, setIsApplyingWorkers] = useState<boolean>(false);
+
+  // Creator Selection & Toolbar State
+  const [selectedCreatorIds, setSelectedCreatorIds] = useState<Set<string>>(new Set());
+  const [isRestoreModalOpen, setIsRestoreModalOpen] = useState(false);
+  const [savedRunsList, setSavedRunsList] = useState<any[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(false);
+  const [isDeletingSelected, setIsDeletingSelected] = useState(false);
+  const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const [recoveryStatus, setRecoveryStatus] = useState<any>(null);
+  const [isRestoringRun, setIsRestoringRun] = useState(false);
+
+  const handleToggleSelectCreator = (id: string) => {
+    setSelectedCreatorIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllCreators = () => {
+    if (selectedCreatorIds.size === creators.length && creators.length > 0) {
+      setSelectedCreatorIds(new Set());
+    } else {
+      setSelectedCreatorIds(new Set(creators.map((c) => c.channelId || c.id)));
+    }
+  };
+
+  const handleExportSelectedCSV = () => {
+    const selectedCreators = creators.filter((c) => selectedCreatorIds.has(c.channelId || c.id));
+    if (selectedCreators.length === 0) return;
+
+    const csv = generateCompleteCreatorsCsv(selectedCreators);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+    const filename = `selected_creators_${timestamp}.csv`;
+    triggerCsvDownload(csv, filename);
+  };
+
+  const handleDeleteSelectedCreators = async () => {
+    if (selectedCreatorIds.size === 0) return;
+    const count = selectedCreatorIds.size;
+    if (!window.confirm(`Remove ${count} selected creator(s) from current session?\n(Note: The persistent SQLite database remains 100% intact.)`)) {
+      return;
+    }
+    setIsDeletingSelected(true);
+    try {
+      const channelIds = Array.from(selectedCreatorIds);
+      await safeFetchJson('/api/discovery/creators/delete-selected', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channelIds }),
+      });
+      setCreators((prev) => prev.filter((c) => !selectedCreatorIds.has(c.channelId || c.id)));
+      setSelectedCreatorIds(new Set());
+    } catch (e) {
+      console.error('Delete selected failed:', e);
+    } finally {
+      setIsDeletingSelected(false);
+    }
+  };
+
+  const handleDeleteAllCreators = async () => {
+    if (creators.length === 0) return;
+    if (!window.confirm(`Clear all ${creators.length} creator(s) from current session?\n(Note: The persistent SQLite database remains 100% intact.)`)) {
+      return;
+    }
+    setIsDeletingAll(true);
+    try {
+      await safeFetchJson('/api/discovery/creators/delete-all', {
+        method: 'POST',
+      });
+      setCreators([]);
+      setSelectedCreatorIds(new Set());
+    } catch (e) {
+      console.error('Delete all failed:', e);
+    } finally {
+      setIsDeletingAll(false);
+    }
+  };
+
+  const handleOpenRestoreModal = async () => {
+    setIsRestoreModalOpen(true);
+    setLoadingRuns(true);
+    try {
+      const data = await safeFetchJson<any>('/api/discovery/runs');
+      if (data?.runs) {
+        setSavedRunsList(data.runs);
+      }
+    } catch (e) {
+      console.error('Failed to load runs:', e);
+    } finally {
+      setLoadingRuns(false);
+    }
+  };
+
+  const handleRestoreRun = async (runId: string) => {
+    setIsRestoringRun(true);
+    try {
+      const res = await safeFetchJson<any>('/api/discovery/runs/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId }),
+      });
+      if (res?.creators && Array.isArray(res.creators)) {
+        setCreators(res.creators);
+        setSelectedCreatorIds(new Set());
+        setIsRestoreModalOpen(false);
+      }
+    } catch (e) {
+      console.error('Failed to restore run:', e);
+    } finally {
+      setIsRestoringRun(false);
+    }
+  };
+
+  const handleRestoreAllHistorical = async () => {
+    if (!window.confirm('Restore all historical creator records from SQLite database into current session workspace?')) {
+      return;
+    }
+    setIsRestoringRun(true);
+    try {
+      const res = await safeFetchJson<any>('/api/discovery/restore-historical', {
+        method: 'POST',
+      });
+      if (res?.creators && Array.isArray(res.creators)) {
+        setCreators(res.creators);
+        setSelectedCreatorIds(new Set());
+        setIsRestoreModalOpen(false);
+      }
+    } catch (e) {
+      console.error('Failed to restore historical records:', e);
+    } finally {
+      setIsRestoringRun(false);
+    }
+  };
+
+  const handleRestoreInterruptedDiscovery = async () => {
+    setIsRestoringRun(true);
+    try {
+      await safeFetchJson('/api/discovery/recovery/resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      await fetchData();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsRestoringRun(false);
+    }
+  };
+
+  const handleStartNewDiscovery = async () => {
+    setIsRestoringRun(true);
+    try {
+      await safeFetchJson('/api/discovery/recovery/start-new', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      await fetchData();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsRestoringRun(false);
+    }
+  };
 
   // Test Mode & Clear Demo Data State
   const [isPurgingData, setIsPurgingData] = useState(false);
@@ -448,15 +645,23 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
   const [formMaxDaysUpload, setFormMaxDaysUpload] = useState(90);
 
   // Runtime Timer calculation
-  const [startTime] = useState<Date>(new Date());
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsedSeconds(Math.floor((Date.now() - startTime.getTime()) / 1000));
-    }, 1000);
+    if (stats.status !== 'RUNNING' || !stats.startedAt) {
+      setElapsedSeconds(stats.status === 'PAUSED' ? (stats.runtimeSeconds || 0) : 0);
+      return;
+    }
+
+    const startMs = new Date(stats.startedAt).getTime();
+    const tick = () => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    };
+    tick();
+
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [startTime]);
+  }, [stats.status, stats.startedAt, stats.runtimeSeconds]);
 
   const formatRuntime = (sec: number) => {
     const hrs = Math.floor(sec / 3600);
@@ -467,29 +672,77 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
       .padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Fetch Stats & Data
+  // Fetch Stats & Data with high-capacity consolidated polling fallback
   const fetchData = async () => {
     try {
-      const [statsRes, kwRes, workersRes, creatorsRes, countryRes, leadRes, logsRes] = await Promise.all([
-        safeFetchJson('/api/discovery/stats'),
-        safeFetchJson('/api/discovery/keywords'),
-        safeFetchJson('/api/discovery/workers'),
-        safeFetchJson(
+      // 1. Attempt consolidated single-request poll to drastically reduce Cloud Run concurrency load
+      const pollRes = await safeFetchJson<{
+        success: boolean;
+        stats?: EngineStats;
+        keywords?: DiscoveryKeyword[];
+        workers?: DiscoveryWorker[];
+        countryStats?: CountryLeadStat[];
+        leadSettings?: LeadSettings;
+        logs?: DiscoveryLog[];
+      }>('/api/discovery/poll');
+
+      let statsRes = pollRes?.stats;
+      let kwRes = pollRes ? { keywords: pollRes.keywords } : null;
+      let workersRes = pollRes ? { workers: pollRes.workers } : null;
+      let countryRes = pollRes ? { countryStats: pollRes.countryStats } : null;
+      let leadRes = pollRes ? { settings: pollRes.leadSettings } : null;
+      let logsRes = pollRes ? { logs: pollRes.logs } : null;
+
+      // 2. Fetch channels list (or full fallback if /poll is unavailable)
+      let creatorsRes: any = null;
+      if (pollRes) {
+        creatorsRes = await safeFetchJson(
           `/api/discovery/channels?search=${encodeURIComponent(
             channelSearch
           )}&country=${encodeURIComponent(selectedCountry)}&category=${encodeURIComponent(
             selectedCategory
           )}&minScore=${minScore}&hasEmail=${hasEmailOnly}&leadOnly=${leadOnlyFilter}`
-        ),
-        safeFetchJson('/api/discovery/country-stats'),
-        safeFetchJson('/api/discovery/lead-settings'),
-        safeFetchJson('/api/discovery/logs'),
-      ]);
+        );
+      } else {
+        // Fallback to legacy individual multi-request polling
+        const [fStats, fKw, fWorkers, fCreators, fCountry, fLead, fLogs] = await Promise.all([
+          safeFetchJson('/api/discovery/stats'),
+          safeFetchJson('/api/discovery/keywords'),
+          safeFetchJson('/api/discovery/workers'),
+          safeFetchJson(
+            `/api/discovery/channels?search=${encodeURIComponent(
+              channelSearch
+            )}&country=${encodeURIComponent(selectedCountry)}&category=${encodeURIComponent(
+              selectedCategory
+            )}&minScore=${minScore}&hasEmail=${hasEmailOnly}&leadOnly=${leadOnlyFilter}`
+          ),
+          safeFetchJson('/api/discovery/country-stats'),
+          safeFetchJson('/api/discovery/lead-settings'),
+          safeFetchJson('/api/discovery/logs'),
+        ]);
+        statsRes = fStats;
+        kwRes = fKw;
+        workersRes = fWorkers;
+        creatorsRes = fCreators;
+        countryRes = fCountry;
+        leadRes = fLead;
+        logsRes = fLogs;
+      }
+
+      if (!statsRes && !creatorsRes) {
+        setApiConnectionError('Connecting to discovery server... Stored SQLite & checkpoint records remain safely preserved on disk.');
+        return;
+      }
+
+      setApiConnectionError(null);
+      setIsInitialLoading(false);
 
       if (statsRes) setStats(statsRes);
       if (kwRes?.keywords) setKeywords(kwRes.keywords);
       if (workersRes?.workers) setWorkers(workersRes.workers);
-      if (creatorsRes?.creators) setCreators(creatorsRes.creators);
+      if (creatorsRes?.creators && Array.isArray(creatorsRes.creators)) {
+        setCreators(creatorsRes.creators);
+      }
       if (countryRes?.countryStats) setCountryStats(countryRes.countryStats);
       if (leadRes?.settings) {
         setLeadSettings(leadRes.settings);
@@ -501,12 +754,22 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
         setFormMaxDaysUpload(leadRes.settings.maxDaysSinceLastUpload);
       }
       if (logsRes && !isFeedPaused) setLogs(logsRes.logs || []);
-    } catch (err) {
+
+      try {
+        const recRes = await safeFetchJson<any>('/api/discovery/recovery/status');
+        if (recRes?.success) {
+          setRecoveryStatus(recRes);
+        }
+      } catch (_) {}
+    } catch (err: any) {
       console.error('Error fetching discovery engine data:', err);
+      setApiConnectionError(`Connection issue detected during refresh (${err?.message || 'server unreachable'}). Stored data is safe.`);
     }
   };
 
   const [startErrorBanner, setStartErrorBanner] = useState<string | null>(null);
+  const [apiConnectionError, setApiConnectionError] = useState<string | null>(null);
+  const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
 
   useEffect(() => {
     fetchData();
@@ -681,62 +944,266 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const downloadCSV = () => {
-    if (creators.length === 0) return;
-    const headers = [
-      'Channel Name',
-      'Channel URL',
-      'Country',
-      'Country Confidence',
-      'Language',
-      'Subscribers',
-      'Average Views',
-      'Category',
-      'Public Business Email',
-      'Opportunity Score',
-      'Is Qualified Lead',
-      'Source Keyword',
-    ];
+  // Complete Dataset Export States
+  const [exportProgress, setExportProgress] = useState<{
+    isExporting: boolean;
+    loaded: number;
+    total: number;
+    stage: string;
+    error?: string | null;
+    success?: string | null;
+    createdSheetUrl?: string | null;
+    createdSheetTitle?: string | null;
+  } | null>(null);
 
-    const rows = creators.map((c) => [
-      `"${c.channelName.replace(/"/g, '""')}"`,
-      `"${c.channelUrl}"`,
-      `"${c.country}"`,
-      `"${c.countryConfidence}"`,
-      `"${c.language}"`,
-      c.subscriberCount,
-      c.averageViews,
-      `"${c.category}"`,
-      `"${c.publicBusinessEmail || ''}"`,
-      c.opportunityScore,
-      c.isLead ? 'YES' : 'NO',
-      `"${c.sourceKeyword || ''}"`,
-    ]);
+  const handleExportCompleteCSV = async (leadOnly = false) => {
+    try {
+      setExportProgress({
+        isExporting: true,
+        loaded: 0,
+        total: 0,
+        stage: 'Connecting to database...',
+        error: null,
+      });
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `worldwide_youtube_creators_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+      const allCreators = await fetchAllStoredCreators({
+        leadOnly,
+        onProgress: (p) => {
+          setExportProgress({
+            isExporting: true,
+            loaded: p.loaded,
+            total: p.total,
+            stage: p.stage,
+          });
+        },
+      });
+
+      if (allCreators.length === 0) {
+        setExportProgress({
+          isExporting: false,
+          loaded: 0,
+          total: 0,
+          stage: 'No creators found.',
+          error: 'No creators found in the persistent database.',
+        });
+        return;
+      }
+
+      setExportProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              stage: `Generating CSV for ${allCreators.length.toLocaleString()} creators...`,
+            }
+          : null
+      );
+      const csv = generateCompleteCreatorsCsv(allCreators);
+      const filename = leadOnly
+        ? `qualified_leads_export_${allCreators.length}_creators_${Date.now()}.csv`
+        : `complete_worldwide_youtube_creators_${allCreators.length}_creators_${Date.now()}.csv`;
+
+      triggerCsvDownload(csv, filename);
+
+      setExportProgress({
+        isExporting: false,
+        loaded: allCreators.length,
+        total: allCreators.length,
+        stage: `Successfully exported ${allCreators.length.toLocaleString()} / ${allCreators.length.toLocaleString()} creators!`,
+        success: `Downloaded complete CSV with all ${allCreators.length.toLocaleString()} unique creators and full fields.`,
+      });
+    } catch (err: any) {
+      setExportProgress({
+        isExporting: false,
+        loaded: 0,
+        total: 0,
+        stage: 'Export failed',
+        error: err?.message || 'Failed to export creators',
+      });
+    }
   };
 
-  const downloadJSON = () => {
-    if (creators.length === 0) return;
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(creators, null, 2));
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `youtube_creators_${Date.now()}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
+  const handleExportCompleteJSON = async (leadOnly = false) => {
+    try {
+      setExportProgress({
+        isExporting: true,
+        loaded: 0,
+        total: 0,
+        stage: 'Connecting to database...',
+        error: null,
+      });
+
+      const allCreators = await fetchAllStoredCreators({
+        leadOnly,
+        onProgress: (p) => {
+          setExportProgress({
+            isExporting: true,
+            loaded: p.loaded,
+            total: p.total,
+            stage: p.stage,
+          });
+        },
+      });
+
+      if (allCreators.length === 0) {
+        setExportProgress({
+          isExporting: false,
+          loaded: 0,
+          total: 0,
+          stage: 'No creators found.',
+          error: 'No creators found in the persistent database.',
+        });
+        return;
+      }
+
+      const filename = leadOnly
+        ? `qualified_leads_${allCreators.length}_creators_${Date.now()}.json`
+        : `complete_youtube_creators_${allCreators.length}_creators_${Date.now()}.json`;
+
+      triggerJsonDownload(allCreators, filename);
+
+      setExportProgress({
+        isExporting: false,
+        loaded: allCreators.length,
+        total: allCreators.length,
+        stage: `Successfully exported ${allCreators.length.toLocaleString()} / ${allCreators.length.toLocaleString()} creators!`,
+        success: `Downloaded complete JSON dataset containing all ${allCreators.length.toLocaleString()} unique creators.`,
+      });
+    } catch (err: any) {
+      setExportProgress({
+        isExporting: false,
+        loaded: 0,
+        total: 0,
+        stage: 'Export failed',
+        error: err?.message || 'Failed to export JSON',
+      });
+    }
   };
+
+  const handleExportToGoogleSheets = async (leadOnly = false) => {
+    try {
+      setExportProgress({
+        isExporting: true,
+        loaded: 0,
+        total: 0,
+        stage: 'Authenticating with Google...',
+        error: null,
+      });
+
+      let token = await getAccessToken();
+      if (!token) {
+        const signRes = await googleSignIn();
+        if (signRes) {
+          token = signRes.accessToken;
+        }
+      }
+
+      if (!token) {
+        throw new Error('Please sign in with Google to create spreadsheets directly in your Google Drive.');
+      }
+
+      setExportProgress({
+        isExporting: true,
+        loaded: 0,
+        total: 0,
+        stage: 'Fetching complete dataset from database...',
+      });
+
+      const allCreators = await fetchAllStoredCreators({
+        leadOnly,
+        onProgress: (p) => {
+          setExportProgress({
+            isExporting: true,
+            loaded: p.loaded,
+            total: p.total,
+            stage: p.stage,
+          });
+        },
+      });
+
+      if (allCreators.length === 0) {
+        throw new Error('No creators found to export.');
+      }
+
+      const title = leadOnly
+        ? `YouTube Qualified Leads - ${allCreators.length} Creators - ${new Date().toISOString().split('T')[0]}`
+        : `YouTube Complete Creators Database - ${allCreators.length} Channels - ${new Date().toISOString().split('T')[0]}`;
+
+      const res = await exportCreatorsToGoogleSheet(token, allCreators, title, (stage) => {
+        setExportProgress((prev) => (prev ? { ...prev, stage } : null));
+      });
+
+      setExportProgress({
+        isExporting: false,
+        loaded: allCreators.length,
+        total: allCreators.length,
+        stage: `Exported ${allCreators.length.toLocaleString()} / ${allCreators.length.toLocaleString()} creators to Google Sheets!`,
+        createdSheetUrl: res.spreadsheetUrl,
+        createdSheetTitle: res.title,
+        success: `Successfully created Google Sheet with ${allCreators.length.toLocaleString()} creators.`,
+      });
+    } catch (err: any) {
+      setExportProgress({
+        isExporting: false,
+        loaded: 0,
+        total: 0,
+        stage: 'Google Sheets export failed',
+        error: err?.message || 'Failed to export to Google Sheets',
+      });
+    }
+  };
+
+  const handleCopyGoogleSheetsTSV = async (leadOnly = false) => {
+    try {
+      setExportProgress({
+        isExporting: true,
+        loaded: 0,
+        total: 0,
+        stage: 'Fetching complete dataset for clipboard...',
+      });
+
+      const allCreators = await fetchAllStoredCreators({
+        leadOnly,
+        onProgress: (p) => {
+          setExportProgress({
+            isExporting: true,
+            loaded: p.loaded,
+            total: p.total,
+            stage: p.stage,
+          });
+        },
+      });
+
+      if (allCreators.length === 0) {
+        throw new Error('No creators found to copy.');
+      }
+
+      const tsv = generateCompleteCreatorsTsv(allCreators);
+      await navigator.clipboard.writeText(tsv);
+
+      setExportProgress({
+        isExporting: false,
+        loaded: allCreators.length,
+        total: allCreators.length,
+        stage: `Copied ${allCreators.length.toLocaleString()} / ${allCreators.length.toLocaleString()} creators to clipboard!`,
+        success: `Copied ${allCreators.length.toLocaleString()} creators formatted for instant Google Sheets pasting (Ctrl+V).`,
+      });
+    } catch (err: any) {
+      setExportProgress({
+        isExporting: false,
+        loaded: 0,
+        total: 0,
+        stage: 'Copy failed',
+        error: err?.message || 'Failed to copy to clipboard',
+      });
+    }
+  };
+
+  // Backwards compatible aliases
+  const downloadCSV = () => handleExportCompleteCSV(false);
+  const downloadJSON = () => handleExportCompleteJSON(false);
 
   // Calculations for progress & queues
-  const totalKeywordsCount = keywords.length || stats.queuedKeywords + stats.completedKeywords + stats.activeSearches || 1;
+  const totalKeywordsCount = keywords.length > 0 ? keywords.length : (stats.queuedKeywords + stats.completedKeywords + stats.activeSearches);
   const completedKwCount = stats.completedKeywords;
   const runningKwCount = stats.activeSearches;
   const pendingKwCount = stats.queuedKeywords;
@@ -836,9 +1303,19 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
               </div>
 
               <div className="flex items-center gap-4 text-xs text-zinc-400 mt-1 font-mono">
-                <span>Started: {startTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                <span>
+                  Started:{' '}
+                  {stats.status === 'RUNNING' || (stats.status === 'PAUSED' && stats.startedAt)
+                    ? new Date(stats.startedAt!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                    : '--'}
+                </span>
                 <span>•</span>
-                <span>Runtime: {formatRuntime(elapsedSeconds)}</span>
+                <span>
+                  Runtime:{' '}
+                  {stats.status === 'RUNNING' || stats.status === 'PAUSED'
+                    ? formatRuntime(elapsedSeconds)
+                    : '00:00:00'}
+                </span>
                 <span>•</span>
                 <span className="text-zinc-300">
                   Desired: <strong className="text-lime-400">{stats.desiredWorkers || stats.maxWorkers}</strong> | Connected: <strong className="text-amber-400">{stats.connectedWorkers ?? stats.activeWorkers}</strong> | Active: <strong className="text-emerald-400">{stats.activeWorkers}</strong>
@@ -961,6 +1438,27 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
           </div>
         )}
 
+        {/* DATABASE PROTECTION & API CONNECTION ERROR BANNER */}
+        {apiConnectionError && (
+          <div className="mt-3 bg-amber-950/40 border border-amber-500/40 text-amber-200 px-4 py-3 rounded-xl flex items-center justify-between gap-3 shadow-lg">
+            <div className="flex items-center gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 animate-pulse" />
+              <div>
+                <span className="font-bold text-xs uppercase tracking-wider text-amber-300 block">
+                  Persistent Database Safe & Protected
+                </span>
+                <span className="text-xs text-amber-200/90">{apiConnectionError}</span>
+              </div>
+            </div>
+            <button
+              onClick={() => fetchData()}
+              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold text-xs rounded-lg transition-all shrink-0"
+            >
+              Retry Sync
+            </button>
+          </div>
+        )}
+
         {/* PROMINENT ALERT BANNER WHEN ZERO WORKERS CONNECTED */}
         {stats.activeWorkers === 0 && stats.status === 'RUNNING' && (
           <div className="mt-3 bg-amber-500/10 border-2 border-amber-500/40 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
@@ -983,6 +1481,42 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
             >
               <Terminal className="w-4 h-4" /> Setup Local Worker Now
             </button>
+          </div>
+        )}
+
+        {/* INTERRUPTED DISCOVERY BANNER (CRASH / UNEXPECTED SHUTDOWN DETECTION) */}
+        {recoveryStatus?.hasInterruptedRun && recoveryStatus?.interruptedRun && stats.status !== 'RUNNING' && (
+          <div className="mt-3 bg-amber-500/15 border-2 border-amber-500/60 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl animate-in fade-in">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-amber-500/25 rounded-xl text-amber-400 shrink-0 mt-0.5">
+                <AlertTriangle className="w-6 h-6 animate-pulse" />
+              </div>
+              <div>
+                <h4 className="text-sm font-black uppercase text-amber-400 tracking-wider flex items-center gap-2">
+                  Interrupted Discovery Found
+                </h4>
+                <p className="text-xs text-zinc-300 mt-1">
+                  Discovery run <span className="font-mono text-white font-bold">{recoveryStatus.interruptedRun.runId}</span> was interrupted by an unexpected shutdown ({recoveryStatus.stats?.completedKeywords || 0} keywords completed, {recoveryStatus.stats?.pendingKeywords || 0} pending). All discovered leads remain safely preserved on disk.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                onClick={handleRestoreInterruptedDiscovery}
+                disabled={isRestoringRun}
+                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-zinc-950 font-black text-xs rounded-xl transition-all flex items-center gap-2 shadow-md shadow-amber-500/20 disabled:opacity-50"
+              >
+                {isRestoringRun ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                Restore Interrupted Discovery
+              </button>
+              <button
+                onClick={handleStartNewDiscovery}
+                disabled={isRestoringRun}
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all flex items-center gap-2 disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" /> Start New Discovery
+              </button>
+            </div>
           </div>
         )}
       </header>
@@ -1011,6 +1545,25 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
               >
                 <LayoutDashboard className="w-4 h-4 shrink-0" />
                 {!sidebarCollapsed && <span>Overview & Progress</span>}
+              </button>
+
+              <button
+                onClick={() => setActiveTab('gemini_copilot')}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-bold text-xs transition-all ${
+                  activeTab === 'gemini_copilot'
+                    ? 'bg-blue-600/25 text-blue-300 border border-blue-500/50 shadow-md shadow-blue-500/20'
+                    : 'text-zinc-400 hover:text-white hover:bg-zinc-800/60'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Sparkles className="w-4 h-4 text-cyan-400 shrink-0 animate-pulse" />
+                  {!sidebarCollapsed && <span>Gemini Copilot</span>}
+                </div>
+                {!sidebarCollapsed && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-blue-500/20 text-cyan-300 border border-cyan-500/30">
+                    GEMINI
+                  </span>
+                )}
               </button>
 
               <button
@@ -1198,7 +1751,7 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
               mode={stats.mode || 'RECOMMENDATION_GRAPH'}
               engineStatus={stats.status}
               onSetMode={handleSetMode}
-              onControlAction={(act) => handleControlAction(act)}
+              onControlAction={(act) => handleControlAction(act === 'START' ? 'RUNNING' : act)}
             />
           )}
 
@@ -1207,204 +1760,204 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
             <div className="space-y-6">
               {/* Top Dashboard Stat Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {/* QUEUE PROGRESS */}
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center justify-between text-zinc-400 text-xs">
-                    <span className="font-bold uppercase tracking-wider">Search Queue</span>
-                    <Search className="w-4 h-4 text-lime-400" />
-                  </div>
-                  <div className="flex items-baseline justify-between">
-                    <span className="text-2xl font-black text-white font-mono">
-                      {completedKwCount} <span className="text-xs text-zinc-500 font-normal">/ {totalKeywordsCount}</span>
-                    </span>
-                    <span className="text-sm font-black text-lime-400 font-mono">{progressPct}%</span>
-                  </div>
-                  <div className="w-full bg-zinc-800 h-2 rounded-full overflow-hidden">
-                    <div
-                      className="bg-gradient-to-r from-lime-500 to-emerald-400 h-full transition-all duration-500"
-                      style={{ width: `${progressPct}%` }}
-                    ></div>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
-                    <span>Pending: {pendingKwCount}</span>
-                    <span>Running: {runningKwCount}</span>
-                  </div>
-                </div>
-
-                {/* WORKERS METRIC CARD */}
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center justify-between text-zinc-400 text-xs">
-                    <span className="font-bold uppercase tracking-wider">Browser Workers</span>
-                    <Cpu className={stats.connectedWorkers > 0 ? 'w-4 h-4 text-emerald-400 animate-pulse' : 'w-4 h-4 text-amber-400'} />
-                  </div>
-                  <div className="grid grid-cols-3 gap-2 text-center pt-1">
-                    <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
-                      <div className="text-[10px] text-zinc-500 uppercase font-bold">Desired</div>
-                      <div className="text-lg font-black text-lime-400 font-mono">{stats.desiredWorkers || stats.maxWorkers}</div>
+                  {/* QUEUE PROGRESS */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between text-zinc-400 text-xs">
+                      <span className="font-bold uppercase tracking-wider">Search Queue</span>
+                      <Search className="w-4 h-4 text-lime-400" />
                     </div>
-                    <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
-                      <div className="text-[10px] text-zinc-500 uppercase font-bold">Connected</div>
-                      <div className="text-lg font-black text-amber-400 font-mono">{stats.connectedWorkers ?? stats.activeWorkers}</div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-2xl font-black text-white font-mono">
+                        {completedKwCount} <span className="text-xs text-zinc-500 font-normal">/ {totalKeywordsCount}</span>
+                      </span>
+                      <span className="text-sm font-black text-lime-400 font-mono">{progressPct}%</span>
                     </div>
-                    <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
-                      <div className="text-[10px] text-zinc-500 uppercase font-bold">Active</div>
-                      <div className="text-lg font-black text-emerald-400 font-mono">{stats.activeWorkers}</div>
+                    <div className="w-full bg-zinc-800 h-2 rounded-full overflow-hidden">
+                      <div
+                        className="bg-gradient-to-r from-lime-500 to-emerald-400 h-full transition-all duration-500"
+                        style={{ width: `${progressPct}%` }}
+                      ></div>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
+                      <span>Pending: {pendingKwCount}</span>
+                      <span>Running: {runningKwCount}</span>
                     </div>
                   </div>
-                  <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
-                    <span>Mode: <strong className="text-lime-400 uppercase">{stats.browserMode}</strong></span>
-                    <button onClick={() => setActiveTab('local_setup')} className="text-lime-400 hover:underline font-bold text-[11px]">
-                      Worker Setup →
-                    </button>
+
+                  {/* WORKERS METRIC CARD */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between text-zinc-400 text-xs">
+                      <span className="font-bold uppercase tracking-wider">Browser Workers</span>
+                      <Cpu className={stats.connectedWorkers > 0 ? 'w-4 h-4 text-emerald-400 animate-pulse' : 'w-4 h-4 text-amber-400'} />
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-center pt-1">
+                      <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
+                        <div className="text-[10px] text-zinc-500 uppercase font-bold">Desired</div>
+                        <div className="text-lg font-black text-lime-400 font-mono">{stats.desiredWorkers || stats.maxWorkers}</div>
+                      </div>
+                      <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
+                        <div className="text-[10px] text-zinc-500 uppercase font-bold">Connected</div>
+                        <div className="text-lg font-black text-amber-400 font-mono">{stats.connectedWorkers ?? stats.activeWorkers}</div>
+                      </div>
+                      <div className="bg-zinc-950 p-2 rounded-xl border border-zinc-800">
+                        <div className="text-[10px] text-zinc-500 uppercase font-bold">Active</div>
+                        <div className="text-lg font-black text-emerald-400 font-mono">{stats.activeWorkers}</div>
+                      </div>
+                    </div>
+                    <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
+                      <span>Mode: <strong className="text-lime-400 uppercase">{stats.browserMode}</strong></span>
+                      <button onClick={() => setActiveTab('local_setup')} className="text-lime-400 hover:underline font-bold text-[11px]">
+                        Worker Setup →
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* DISCOVERED CREATORS */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between text-zinc-400 text-xs">
+                      <span className="font-bold uppercase tracking-wider">Discovered Creators</span>
+                      <Globe className="w-4 h-4 text-cyan-400" />
+                    </div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-2xl font-black text-white font-mono">
+                        {stats.channelsDiscovered.toLocaleString()}
+                      </span>
+                      <span className="text-xs text-zinc-400">Deduplicated</span>
+                    </div>
+                    <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
+                      <span>Processed Videos: <strong className="text-white font-mono">{stats.videosProcessed.toLocaleString()}</strong></span>
+                    </div>
+                  </div>
+
+                  {/* QUALIFIED LEADS */}
+                  <div className="bg-zinc-900 border border-emerald-500/30 bg-emerald-950/10 rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between text-zinc-400 text-xs">
+                      <span className="font-bold uppercase tracking-wider text-emerald-400">Qualified Leads</span>
+                      <Flame className="w-4 h-4 text-emerald-400 animate-pulse" />
+                    </div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-2xl font-black text-emerald-400 font-mono">
+                        {stats.qualifiedLeads.toLocaleString()}
+                      </span>
+                      <span className="text-xs font-bold text-emerald-400 bg-emerald-500/20 px-2 py-0.5 rounded-full">
+                        {stats.channelsDiscovered > 0
+                          ? `${Math.round((stats.qualifiedLeads / stats.channelsDiscovered) * 100)}% Conversion`
+                          : '0%'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
+                      <span>Criteria: <strong className="text-zinc-200">{leadSettings.minSubscribers.toLocaleString()}+ Subs</strong></span>
+                      <button onClick={() => setActiveTab('leads')} className="text-emerald-400 hover:underline font-bold">
+                        View Leads
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* DISCOVERED CREATORS */}
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center justify-between text-zinc-400 text-xs">
-                    <span className="font-bold uppercase tracking-wider">Discovered Creators</span>
-                    <Globe className="w-4 h-4 text-cyan-400" />
-                  </div>
-                  <div className="flex items-baseline justify-between">
-                    <span className="text-2xl font-black text-white font-mono">
-                      {stats.channelsDiscovered.toLocaleString()}
-                    </span>
-                    <span className="text-xs text-zinc-400">Deduplicated</span>
-                  </div>
-                  <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
-                    <span>Processed Videos: <strong className="text-white font-mono">{stats.videosProcessed.toLocaleString()}</strong></span>
-                  </div>
-                </div>
+                {/* SECONDARY ROW: LOCATION EXCLUSION AUDIT CARD & COUNTRY LEADERBOARD */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  {/* REAL-TIME QUALIFIED LEADS BY COUNTRY LEADERBOARD */}
+                  <div className="lg:col-span-2 bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h2 className="text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
+                          <Globe className="w-4 h-4 text-lime-400" /> QUALIFIED LEADS BY COUNTRY LEADERBOARD
+                        </h2>
+                        <p className="text-xs text-zinc-400 mt-1">
+                          Real-time country distribution calculated directly from verified qualified creator leads
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 bg-lime-500/10 text-lime-400 border border-lime-500/30 rounded-full text-xs font-bold font-mono">
+                        {countryStats.length} Countries Discovered
+                      </span>
+                    </div>
 
-                {/* QUALIFIED LEADS */}
-                <div className="bg-zinc-900 border border-emerald-500/30 bg-emerald-950/10 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center justify-between text-zinc-400 text-xs">
-                    <span className="font-bold uppercase tracking-wider text-emerald-400">Qualified Leads</span>
-                    <Flame className="w-4 h-4 text-emerald-400 animate-pulse" />
+                    {countryStats.length === 0 ? (
+                      <div className="p-8 text-center text-zinc-500 bg-zinc-950 rounded-xl border border-zinc-800 space-y-2">
+                        <Globe className="w-8 h-8 text-zinc-600 mx-auto" />
+                        <p className="text-xs">No country statistics available yet. Run a discovery cycle or connect local browser workers to populate lead counts.</p>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {countryStats.map((item) => (
+                          <div
+                            key={item.country}
+                            onClick={() => {
+                              setSelectedCountry(item.country);
+                              setActiveTab('channels');
+                            }}
+                            className="group bg-zinc-950 p-3.5 rounded-xl border border-zinc-800/80 hover:border-lime-500/50 transition-all cursor-pointer space-y-2"
+                          >
+                            <div className="flex items-center justify-between text-xs">
+                              <div className="flex items-center gap-2.5 font-bold text-white group-hover:text-lime-400 transition-colors">
+                                <span className="text-base">{item.flag}</span>
+                                <span>{item.country}</span>
+                              </div>
+                              <div className="flex items-center gap-3 font-mono">
+                                <span className="text-zinc-400">Avg Score: <strong className="text-emerald-400">{item.avgScore}/100</strong></span>
+                                <span className="text-white font-bold">{item.count.toLocaleString()} Leads</span>
+                                <span className="text-lime-400 font-bold w-12 text-right">{item.pct}%</span>
+                              </div>
+                            </div>
+                            <div className="w-full bg-zinc-900 h-2 rounded-full overflow-hidden">
+                              <div
+                                className="bg-lime-500 h-full rounded-full transition-all duration-500"
+                                style={{ width: `${Math.max(2, item.pct)}%` }}
+                              ></div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-baseline justify-between">
-                    <span className="text-2xl font-black text-emerald-400 font-mono">
-                      {stats.qualifiedLeads.toLocaleString()}
-                    </span>
-                    <span className="text-xs font-bold text-emerald-400 bg-emerald-500/20 px-2 py-0.5 rounded-full">
-                      {stats.channelsDiscovered > 0
-                        ? `${Math.round((stats.qualifiedLeads / stats.channelsDiscovered) * 100)}% Conversion`
-                        : '0%'}
-                    </span>
-                  </div>
-                  <div className="text-xs text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-800">
-                    <span>Criteria: <strong className="text-zinc-200">{leadSettings.minSubscribers.toLocaleString()}+ Subs</strong></span>
-                    <button onClick={() => setActiveTab('leads')} className="text-emerald-400 hover:underline font-bold">
-                      View Leads
-                    </button>
-                  </div>
-                </div>
-              </div>
 
-              {/* SECONDARY ROW: LOCATION EXCLUSION AUDIT CARD & COUNTRY LEADERBOARD */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                {/* REAL-TIME QUALIFIED LEADS BY COUNTRY LEADERBOARD */}
-                <div className="lg:col-span-2 bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-5">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h2 className="text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
-                        <Globe className="w-4 h-4 text-lime-400" /> QUALIFIED LEADS BY COUNTRY LEADERBOARD
+                  {/* LOCATION EXCLUSION AUDIT CARD */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-5 flex flex-col justify-between">
+                    <div className="space-y-4">
+                      <h2 className="text-sm font-black uppercase tracking-wider text-rose-400 flex items-center gap-2">
+                        <ShieldAlert className="w-4 h-4 text-rose-400" /> LOCATION EXCLUSIONS AUDIT
                       </h2>
-                      <p className="text-xs text-zinc-400 mt-1">
-                        Real-time country distribution calculated directly from verified qualified creator leads
+                      <p className="text-xs text-zinc-400">
+                        Strict exclusion enforcement guarantees India & Bangladesh creators are filtered out during ingestion.
                       </p>
-                    </div>
-                    <span className="px-2.5 py-1 bg-lime-500/10 text-lime-400 border border-lime-500/30 rounded-full text-xs font-bold font-mono">
-                      {countryStats.length} Countries Discovered
-                    </span>
-                  </div>
 
-                  {countryStats.length === 0 ? (
-                    <div className="p-8 text-center text-zinc-500 bg-zinc-950 rounded-xl border border-zinc-800 space-y-2">
-                      <Globe className="w-8 h-8 text-zinc-600 mx-auto" />
-                      <p className="text-xs">No country statistics available yet. Run a discovery cycle or connect local browser workers to populate lead counts.</p>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {countryStats.map((item) => (
-                        <div
-                          key={item.country}
-                          onClick={() => {
-                            setSelectedCountry(item.country);
-                            setActiveTab('channels');
-                          }}
-                          className="group bg-zinc-950 p-3.5 rounded-xl border border-zinc-800/80 hover:border-lime-500/50 transition-all cursor-pointer space-y-2"
-                        >
-                          <div className="flex items-center justify-between text-xs">
-                            <div className="flex items-center gap-2.5 font-bold text-white group-hover:text-lime-400 transition-colors">
-                              <span className="text-base">{item.flag}</span>
-                              <span>{item.country}</span>
-                            </div>
-                            <div className="flex items-center gap-3 font-mono">
-                              <span className="text-zinc-400">Avg Score: <strong className="text-emerald-400">{item.avgScore}/100</strong></span>
-                              <span className="text-white font-bold">{item.count.toLocaleString()} Leads</span>
-                              <span className="text-lime-400 font-bold w-12 text-right">{item.pct}%</span>
-                            </div>
+                      <div className="space-y-3">
+                        <div className="p-3 bg-zinc-950 rounded-xl border border-zinc-800 flex items-center justify-between">
+                          <div className="flex items-center gap-2.5 text-xs text-zinc-300">
+                            <span>🇮🇳 India Filter</span>
                           </div>
-                          <div className="w-full bg-zinc-900 h-2 rounded-full overflow-hidden">
-                            <div
-                              className="bg-lime-500 h-full rounded-full transition-all duration-500"
-                              style={{ width: `${Math.max(2, item.pct)}%` }}
-                            ></div>
+                          <span className="font-mono text-xs font-bold text-rose-400">
+                            {stats.excludedIndia.toLocaleString()} Excluded
+                          </span>
+                        </div>
+
+                        <div className="p-3 bg-zinc-950 rounded-xl border border-zinc-800 flex items-center justify-between">
+                          <div className="flex items-center gap-2.5 text-xs text-zinc-300">
+                            <span>🇧🇩 Bangladesh Filter</span>
                           </div>
+                          <span className="font-mono text-xs font-bold text-rose-400">
+                            {stats.excludedBangladesh.toLocaleString()} Excluded
+                          </span>
                         </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
 
-                {/* LOCATION EXCLUSION AUDIT CARD */}
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-5 flex flex-col justify-between">
-                  <div className="space-y-4">
-                    <h2 className="text-sm font-black uppercase tracking-wider text-rose-400 flex items-center gap-2">
-                      <ShieldAlert className="w-4 h-4 text-rose-400" /> LOCATION EXCLUSIONS AUDIT
-                    </h2>
-                    <p className="text-xs text-zinc-400">
-                      Strict exclusion enforcement guarantees India & Bangladesh creators are filtered out during ingestion.
-                    </p>
-
-                    <div className="space-y-3">
-                      <div className="p-3 bg-zinc-950 rounded-xl border border-zinc-800 flex items-center justify-between">
-                        <div className="flex items-center gap-2.5 text-xs text-zinc-300">
-                          <span>🇮🇳 India Filter</span>
+                        <div className="p-3 bg-zinc-950 rounded-xl border border-emerald-500/30 flex items-center justify-between">
+                          <div className="flex items-center gap-2.5 text-xs text-zinc-300">
+                            <span>🌐 Unknown Locations</span>
+                          </div>
+                          <span className="font-mono text-xs font-bold text-emerald-400">
+                            {stats.unknownLocationCount.toLocaleString()} Retained
+                          </span>
                         </div>
-                        <span className="font-mono text-xs font-bold text-rose-400">
-                          {stats.excludedIndia.toLocaleString()} Excluded
-                        </span>
-                      </div>
-
-                      <div className="p-3 bg-zinc-950 rounded-xl border border-zinc-800 flex items-center justify-between">
-                        <div className="flex items-center gap-2.5 text-xs text-zinc-300">
-                          <span>🇧🇩 Bangladesh Filter</span>
-                        </div>
-                        <span className="font-mono text-xs font-bold text-rose-400">
-                          {stats.excludedBangladesh.toLocaleString()} Excluded
-                        </span>
-                      </div>
-
-                      <div className="p-3 bg-zinc-950 rounded-xl border border-emerald-500/30 flex items-center justify-between">
-                        <div className="flex items-center gap-2.5 text-xs text-zinc-300">
-                          <span>🌐 Unknown Locations</span>
-                        </div>
-                        <span className="font-mono text-xs font-bold text-emerald-400">
-                          {stats.unknownLocationCount.toLocaleString()} Retained
-                        </span>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="pt-4 border-t border-zinc-800 text-[11px] text-zinc-400 space-y-1">
-                    <p>● Unknown channels are strictly retained per global rules.</p>
-                    <p>● Exclusion checks execute automatically during scraper job processing.</p>
+                    <div className="pt-4 border-t border-zinc-800 text-[11px] text-zinc-400 space-y-1">
+                      <p>● Unknown channels are strictly retained per global rules.</p>
+                      <p>● Exclusion checks execute automatically during scraper job processing.</p>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
           )}
 
           {/* TAB: DATA AUDIT & INTEGRITY */}
@@ -1466,6 +2019,14 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                       className="px-3.5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs rounded-xl border border-zinc-700 flex items-center gap-1.5 transition-all"
                     >
                       <Download className="w-3.5 h-3.5 text-lime-400" /> local_agent.js
+                    </a>
+                    <a
+                      href="/api/discovery/sqlite_leads_db.js"
+                      download="sqlite_leads_db.js"
+                      className="px-3.5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs rounded-xl border border-zinc-700 flex items-center gap-1.5 transition-all"
+                      title="Direct download of SQLite leads database engine to put in E:\scraper alongside local_agent.js"
+                    >
+                      <Download className="w-3.5 h-3.5 text-cyan-400" /> sqlite_leads_db.js
                     </a>
                   </div>
                 </div>
@@ -1775,10 +2336,18 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                       <Sliders className="w-4 h-4 text-lime-400" /> Configure Criteria
                     </button>
                     <button
-                      onClick={downloadCSV}
+                      onClick={() => handleExportCompleteCSV(true)}
                       className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black text-xs rounded-xl shadow-lg transition-all flex items-center gap-2"
+                      title="Export all qualified leads from persistent database with all fields"
                     >
                       <FileSpreadsheet className="w-4 h-4" /> Export Qualified Leads CSV
+                    </button>
+                    <button
+                      onClick={() => handleExportToGoogleSheets(true)}
+                      className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-emerald-400 font-bold text-xs rounded-xl border border-zinc-700 transition-all flex items-center gap-2"
+                      title="Directly create Google Sheet in your Drive with all qualified leads"
+                    >
+                      <ExternalLink className="w-4 h-4" /> Google Sheets
                     </button>
                   </div>
                 </div>
@@ -1880,14 +2449,28 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                             <span className="text-xs text-zinc-500 italic">No email public</span>
                           )}
 
-                          <a
-                            href={c.channelUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1"
-                          >
-                            View <ExternalLink className="w-3 h-3" />
-                          </a>
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => {
+                                setChatSelectedCreator(c);
+                                setIsChatDrawerOpen(true);
+                              }}
+                              className="px-3 py-1.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 font-bold text-xs rounded-lg border border-blue-500/30 transition-all flex items-center gap-1"
+                              title="Draft Outreach Pitch with Gemini"
+                            >
+                              <Sparkles className="w-3 h-3 text-cyan-400" />
+                              <span>AI Outreach</span>
+                            </button>
+
+                            <a
+                              href={c.channelUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1"
+                            >
+                              View <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
                         </div>
                       </div>
                     ))
@@ -1937,12 +2520,76 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                     </div>
 
                     <button
-                      onClick={downloadCSV}
-                      className="flex items-center gap-2 px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all"
+                      onClick={() => handleExportCompleteCSV(false)}
+                      className="flex items-center gap-2 px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all cursor-pointer"
+                      title="Export complete stored database of unique channels"
                     >
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Export CSV
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Export Complete CSV ({stats.channelsDiscovered || creators.length})
+                    </button>
+                    <button
+                      onClick={() => handleExportToGoogleSheets(false)}
+                      className="flex items-center gap-2 px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-emerald-400 font-bold text-xs rounded-xl border border-zinc-700 transition-all cursor-pointer"
+                      title="Export complete stored database directly to Google Sheets"
+                    >
+                      <ExternalLink className="w-4 h-4" /> Google Sheets
                     </button>
                   </div>
+                </div>
+
+                {/* Selection and Action Toolbar (Parts 6 & 7) */}
+                <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-zinc-800/80">
+                  <button
+                    onClick={handleSelectAllCreators}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all cursor-pointer"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5 text-lime-400" />
+                    {selectedCreatorIds.size === creators.length && creators.length > 0 ? 'Deselect All' : 'Select All'}
+                  </button>
+
+                  {selectedCreatorIds.size > 0 && (
+                    <span className="text-xs font-mono font-bold text-lime-400 bg-lime-950/60 border border-lime-500/40 px-2.5 py-1.5 rounded-xl animate-in fade-in">
+                      Selected: {selectedCreatorIds.size}
+                    </span>
+                  )}
+
+                  <button
+                    onClick={handleExportSelectedCSV}
+                    disabled={selectedCreatorIds.size === 0}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-lime-500 hover:bg-lime-400 disabled:bg-zinc-800 disabled:text-zinc-600 disabled:border-zinc-800 text-zinc-950 font-black text-xs rounded-xl shadow-md transition-all border border-lime-400 disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
+                    title="Export selected creators as normal UTF-8 CSV"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Selected CSV
+                  </button>
+
+                  <button
+                    onClick={handleDeleteSelectedCreators}
+                    disabled={selectedCreatorIds.size === 0 || isDeletingSelected}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-rose-500/20 disabled:bg-zinc-800/50 text-zinc-300 hover:text-rose-400 disabled:text-zinc-600 font-bold text-xs rounded-xl border border-zinc-700 hover:border-rose-500/30 transition-all cursor-pointer disabled:cursor-not-allowed"
+                    title="Delete selected creators from current session workspace (SQLite remains safe)"
+                  >
+                    {isDeletingSelected ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                    Delete Selected
+                  </button>
+
+                  <button
+                    onClick={handleDeleteAllCreators}
+                    disabled={creators.length === 0 || isDeletingAll}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-rose-500/20 disabled:bg-zinc-800/50 text-zinc-300 hover:text-rose-400 disabled:text-zinc-600 font-bold text-xs rounded-xl border border-zinc-700 hover:border-rose-500/30 transition-all cursor-pointer disabled:cursor-not-allowed"
+                    title="Clear all creators from current session workspace (SQLite remains safe)"
+                  >
+                    {isDeletingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                    Delete All
+                  </button>
+
+                  <button
+                    onClick={handleOpenRestoreModal}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-cyan-400 hover:text-cyan-300 font-bold text-xs rounded-xl border border-zinc-700 hover:border-cyan-500/40 transition-all ml-auto cursor-pointer"
+                    title="Restore previous discovery run or historical creators from database"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restore
+                  </button>
                 </div>
 
                 {/* Filter Bar */}
@@ -2009,20 +2656,32 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                         >
                           <div className="space-y-2">
                             <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <h3 className="text-sm font-bold text-white hover:text-lime-400 transition-colors">
-                                  {c.channelName}
-                                </h3>
-                                <div className="text-[11px] text-zinc-400 truncate max-w-[200px]">{c.category}</div>
+                              <div className="flex items-start gap-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedCreatorIds.has(c.channelId || c.id)}
+                                  onChange={() => handleToggleSelectCreator(c.channelId || c.id)}
+                                  className="mt-1 rounded border-zinc-700 bg-zinc-900 text-lime-500 focus:ring-0 cursor-pointer"
+                                />
+                                <div>
+                                  <h3 className="text-sm font-bold text-white hover:text-lime-400 transition-colors">
+                                    {c.channelName}
+                                  </h3>
+                                  <div className="text-[11px] text-zinc-400 truncate max-w-[180px]">{c.category}</div>
+                                </div>
                               </div>
                               <span
                                 className={`px-2.5 py-1 rounded-full text-xs font-black border ${
-                                  c.isLead
+                                  c.leadStatus === 'EXCLUDED' || c.country === 'India' || c.country === 'Bangladesh'
+                                    ? 'bg-rose-500/20 text-rose-400 border-rose-500/40'
+                                    : c.isLead
                                     ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
                                     : 'bg-zinc-800 text-zinc-400 border-zinc-700'
                                 }`}
                               >
-                                {c.opportunityScore}/100 {c.isLead ? '🔥' : ''}
+                                {c.leadStatus === 'EXCLUDED' || c.country === 'India' || c.country === 'Bangladesh'
+                                  ? 'EXCLUDED'
+                                  : `${c.opportunityScore}/100 ${c.isLead ? '🔥' : ''}`}
                               </span>
                             </div>
 
@@ -2064,15 +2723,27 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                               <span className="text-zinc-500 italic">No email public</span>
                             )}
 
-                            <a
-                              href={c.channelUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
-                              title="View Channel"
-                            >
-                              <ExternalLink className="w-4 h-4" />
-                            </a>
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => {
+                                  setChatSelectedCreator(c);
+                                  setIsChatDrawerOpen(true);
+                                }}
+                                className="p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400"
+                                title="Analyze with Gemini Copilot"
+                              >
+                                <Sparkles className="w-4 h-4" />
+                              </button>
+                              <a
+                                href={c.channelUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                                title="View Channel"
+                              >
+                                <ExternalLink className="w-4 h-4" />
+                              </a>
+                            </div>
                           </div>
                         </div>
                       ))
@@ -2083,6 +2754,15 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                     <table className="w-full text-left text-xs">
                       <thead className="bg-zinc-900 text-zinc-400 uppercase text-[10px] tracking-wider border-b border-zinc-800">
                         <tr>
+                          <th className="p-3.5 w-10 text-center">
+                            <input
+                              type="checkbox"
+                              checked={selectedCreatorIds.size === creators.length && creators.length > 0}
+                              onChange={handleSelectAllCreators}
+                              className="rounded border-zinc-700 bg-zinc-900 text-lime-500 focus:ring-0 cursor-pointer"
+                              title={selectedCreatorIds.size === creators.length ? 'Deselect All' : 'Select All'}
+                            />
+                          </th>
                           <th className="p-3.5">Channel</th>
                           <th className="p-3.5">Country</th>
                           <th className="p-3.5">Verification</th>
@@ -2097,6 +2777,14 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                       <tbody className="divide-y divide-zinc-800 text-zinc-300">
                         {creators.map((c) => (
                           <tr key={c.id} className="hover:bg-zinc-900/50">
+                            <td className="p-3.5 text-center">
+                              <input
+                                type="checkbox"
+                                checked={selectedCreatorIds.has(c.channelId || c.id)}
+                                onChange={() => handleToggleSelectCreator(c.channelId || c.id)}
+                                className="rounded border-zinc-700 bg-zinc-900 text-lime-500 focus:ring-0 cursor-pointer"
+                              />
+                            </td>
                             <td className="p-3.5 font-bold text-white">{c.channelName}</td>
                             <td className="p-3.5 text-zinc-400">{c.country}</td>
                             <td className="p-3.5">
@@ -2119,19 +2807,41 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
                             <td className="p-3.5 font-mono text-emerald-400">{c.publicBusinessEmail || '—'}</td>
                             <td className="p-3.5 text-center font-bold text-emerald-400">{c.opportunityScore}</td>
                             <td className="p-3.5 text-center">
-                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${c.isLead ? 'bg-emerald-500/20 text-emerald-400' : 'bg-zinc-800 text-zinc-400'}`}>
-                                {c.isLead ? 'QUALIFIED' : 'DISCOVERED'}
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                c.leadStatus === 'EXCLUDED' || c.country === 'India' || c.country === 'Bangladesh'
+                                  ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                                  : c.isLead
+                                  ? 'bg-emerald-500/20 text-emerald-400'
+                                  : 'bg-zinc-800 text-zinc-400'
+                              }`}>
+                                {c.leadStatus === 'EXCLUDED' || c.country === 'India' || c.country === 'Bangladesh'
+                                  ? 'EXCLUDED'
+                                  : c.isLead
+                                  ? 'QUALIFIED'
+                                  : 'DISCOVERED'}
                               </span>
                             </td>
                             <td className="p-3.5 text-right">
-                              <a
-                                href={c.channelUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-zinc-400 hover:text-white"
-                              >
-                                <ExternalLink className="w-4 h-4 inline" />
-                              </a>
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  onClick={() => {
+                                    setChatSelectedCreator(c);
+                                    setIsChatDrawerOpen(true);
+                                  }}
+                                  title="Analyze with Gemini Copilot"
+                                  className="p-1.5 text-zinc-400 hover:text-cyan-400 hover:bg-zinc-800 rounded-lg transition-all"
+                                >
+                                  <Sparkles className="w-4 h-4 inline" />
+                                </button>
+                                <a
+                                  href={c.channelUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="p-1.5 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
+                                >
+                                  <ExternalLink className="w-4 h-4 inline" />
+                                </a>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -2524,26 +3234,65 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
 
                 {/* Exports Center */}
                 <div className="pt-4 border-t border-zinc-800 space-y-3">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
-                    Export Discovered Creator Database
-                  </h3>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                        Export Discovered Creator Database
+                      </h3>
+                      <p className="text-[11px] text-zinc-500 mt-0.5">
+                        Exports the entire persistent database ({stats.channelsDiscovered || creators.length} unique channels) with all 39 verified data fields.
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 text-[10px] bg-lime-400/10 text-lime-400 border border-lime-400/30 rounded-lg font-mono font-bold self-start">
+                      {stats.channelsDiscovered || creators.length} Stored Channels
+                    </span>
+                  </div>
 
-                  <div className="flex flex-wrap gap-3">
+                  <div className="flex flex-wrap gap-3 pt-2">
                     <button
-                      onClick={downloadCSV}
+                      onClick={() => handleExportCompleteCSV(false)}
                       className="flex items-center gap-2 px-5 py-2.5 bg-lime-500 hover:bg-lime-400 text-zinc-950 font-black text-xs rounded-xl shadow-lg transition-all"
                     >
-                      <FileSpreadsheet className="w-4 h-4" /> Export CSV Spreadsheet
+                      <FileSpreadsheet className="w-4 h-4" /> Export Complete CSV ({stats.channelsDiscovered || creators.length})
                     </button>
                     <button
-                      onClick={downloadJSON}
-                      className="flex items-center gap-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all"
+                      onClick={() => handleExportToGoogleSheets(false)}
+                      className="flex items-center gap-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-emerald-400 font-bold text-xs rounded-xl border border-zinc-700 shadow-lg transition-all"
+                    >
+                      <ExternalLink className="w-4 h-4" /> Export to Google Sheets
+                    </button>
+                    <button
+                      onClick={() => handleExportCompleteCSV(true)}
+                      className="flex items-center gap-2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Export Qualified Leads CSV ({stats.qualifiedLeads || 0})
+                    </button>
+                    <button
+                      onClick={() => handleExportCompleteJSON(false)}
+                      className="flex items-center gap-2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all"
                     >
                       <FileJson className="w-4 h-4 text-amber-400" /> Export JSON
+                    </button>
+                    <button
+                      onClick={() => handleCopyGoogleSheetsTSV(false)}
+                      className="flex items-center gap-2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-bold text-xs rounded-xl border border-zinc-700 transition-all"
+                    >
+                      <Copy className="w-4 h-4 text-sky-400" /> Copy TSV for Google Sheets
                     </button>
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* TAB 9: GEMINI COPILOT & SEARCH GROUNDING */}
+          {activeTab === 'gemini_copilot' && (
+            <div className="h-[calc(100vh-140px)] min-h-[640px] flex flex-col">
+              <GeminiChatbot
+                discoveryStats={stats}
+                selectedCreator={chatSelectedCreator}
+                className="h-full"
+              />
             </div>
           )}
         </main>
@@ -2592,6 +3341,289 @@ export const GlobalDiscoveryEngine: React.FC<GlobalDiscoveryEngineProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Complete Dataset Export Progress Modal */}
+      {exportProgress && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <FileSpreadsheet className="w-5 h-5 text-lime-400" />
+                <h3 className="text-sm font-black text-white uppercase tracking-wider">
+                  {exportProgress.isExporting
+                    ? 'Exporting Database'
+                    : exportProgress.error
+                    ? 'Export Notice'
+                    : 'Export Complete'}
+                </h3>
+              </div>
+              {!exportProgress.isExporting && (
+                <button
+                  onClick={() => setExportProgress(null)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <p className="text-sm font-semibold text-zinc-200">
+                {exportProgress.stage}
+              </p>
+
+              {exportProgress.total > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-xs text-zinc-400 font-mono">
+                    <span>Progress</span>
+                    <span>
+                      {exportProgress.loaded.toLocaleString()} / {exportProgress.total.toLocaleString()} (
+                      {Math.min(
+                        100,
+                        Math.round((exportProgress.loaded / exportProgress.total) * 100)
+                      )}
+                      %)
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-lime-400 transition-all duration-300 rounded-full"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (exportProgress.loaded / Math.max(1, exportProgress.total)) * 100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {exportProgress.error && (
+                <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-400 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Error during export</p>
+                    <p className="text-red-300/80">{exportProgress.error}</p>
+                  </div>
+                </div>
+              )}
+
+              {exportProgress.createdSheetUrl && (
+                <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2">
+                  <div className="flex items-center gap-2 text-xs text-emerald-400 font-bold">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Google Sheet Created Successfully</span>
+                  </div>
+                  <p className="text-xs text-zinc-300 truncate">
+                    {exportProgress.createdSheetTitle}
+                  </p>
+                  <a
+                    href={exportProgress.createdSheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs rounded-lg transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" /> Open in Google Sheets
+                  </a>
+                </div>
+              )}
+
+              {exportProgress.success && !exportProgress.createdSheetUrl && (
+                <div className="p-3 bg-lime-500/10 border border-lime-500/30 rounded-xl text-xs text-lime-400 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{exportProgress.success}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-800">
+              {!exportProgress.isExporting ? (
+                <button
+                  onClick={() => setExportProgress(null)}
+                  className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs rounded-xl transition-all"
+                >
+                  Close
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 text-xs text-zinc-400 font-mono py-1">
+                  <Loader2 className="w-4 h-4 animate-spin text-lime-400" />
+                  <span>Processing complete database export...</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* RESTORE DISCOVERY SESSION MODAL */}
+      {isRestoreModalOpen && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-zinc-800 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <RotateCcw className="w-5 h-5 text-cyan-400" />
+                <div>
+                  <h3 className="text-sm font-black text-white uppercase tracking-wider">
+                    Restore Discovery Session
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Select a previous discovery run from saved disk files or load historical creators from SQLite.
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsRestoreModalOpen(false)}
+                className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* List of Previous Runs */}
+            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                  Previous Discovery Runs ({savedRunsList.length})
+                </h4>
+                <button
+                  onClick={handleOpenRestoreModal}
+                  disabled={loadingRuns}
+                  className="text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingRuns ? 'animate-spin' : ''}`} /> Refresh
+                </button>
+              </div>
+
+              {loadingRuns ? (
+                <div className="p-8 text-center text-zinc-500 flex flex-col items-center justify-center gap-2">
+                  <Loader2 className="w-6 h-6 animate-spin text-cyan-400" />
+                  <span className="text-xs">Scanning saved runs...</span>
+                </div>
+              ) : savedRunsList.length === 0 ? (
+                <div className="p-8 text-center text-zinc-500 bg-zinc-950 rounded-xl border border-zinc-800 text-xs">
+                  No previous run files found on disk yet. Run a discovery to generate timestamped runs!
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {savedRunsList.map((r: any) => (
+                    <div
+                      key={r.runId}
+                      className="bg-zinc-950 border border-zinc-800 hover:border-cyan-500/40 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono font-bold text-white">{r.runId}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                              r.status === 'COMPLETED'
+                                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                : r.status === 'RUNNING'
+                                ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                                : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                            }`}
+                          >
+                            {r.status || 'SAVED'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                          <span>📅 {r.startedAt ? new Date(r.startedAt).toLocaleString() : 'N/A'}</span>
+                          <span className="text-lime-400 font-semibold">👥 {r.creatorsFound || 0} Creators</span>
+                          <span>🔍 {r.keywordsProcessed || 0} Keywords</span>
+                          {r.emailsFound > 0 && <span className="text-emerald-400">✉️ {r.emailsFound} Emails</span>}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handleRestoreRun(r.runId)}
+                        disabled={isRestoringRun}
+                        className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-black font-bold text-xs rounded-lg transition-all shrink-0 flex items-center gap-1.5 shadow-md shadow-cyan-500/20 cursor-pointer"
+                      >
+                        {isRestoringRun ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                        Restore This Run
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Complete Historical Database Section */}
+              <div className="mt-4 pt-4 border-t border-zinc-800 space-y-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                  Full Persistent Database
+                </h4>
+                <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Globe className="w-4 h-4 text-lime-400" /> All Historical Stored Leads
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Bulk-loads all historical deduplicated creators from SQLite into current workspace session.
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleRestoreAllHistorical}
+                    disabled={isRestoringRun}
+                    className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-lime-400 font-bold text-xs rounded-xl border border-zinc-700 transition-all shrink-0 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isRestoringRun ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
+                    Restore All from SQLite
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-zinc-800 flex justify-end shrink-0">
+              <button
+                onClick={() => setIsRestoreModalOpen(false)}
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs rounded-xl transition-all cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FLOATING LIVE SCRAPING HUD OVERLAY (AR-style glass HUD, automatically appears when scraping runs) */}
+      <ScrapingHud
+        scrapingState={
+          stats.status === 'RUNNING'
+            ? 'running'
+            : stats.status === 'PAUSED'
+            ? 'paused'
+            : 'idle'
+        }
+        engineStats={stats}
+        workers={workers}
+        keywords={keywords}
+        creators={creators}
+        elapsedSeconds={elapsedSeconds}
+      />
+
+      {/* Floating Gemini Copilot Trigger Button */}
+      <button
+        onClick={() => setIsChatDrawerOpen(true)}
+        className="fixed bottom-6 right-6 z-40 flex items-center gap-2 px-4 py-3 rounded-full bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white font-bold text-xs shadow-xl shadow-blue-500/30 hover:scale-105 active:scale-95 transition-all"
+        title="Open Gemini Creator Intelligence Copilot"
+      >
+        <Sparkles className="w-4 h-4 animate-pulse text-cyan-200" />
+        <span>Gemini Copilot</span>
+        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+      </button>
+
+      {/* Floating Gemini Chat Drawer */}
+      {isChatDrawerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-end bg-black/60 backdrop-blur-xs p-4 sm:p-6">
+          <GeminiChatbot
+            isFloating={true}
+            discoveryStats={stats}
+            selectedCreator={chatSelectedCreator}
+            onClose={() => setIsChatDrawerOpen(false)}
+          />
         </div>
       )}
     </div>

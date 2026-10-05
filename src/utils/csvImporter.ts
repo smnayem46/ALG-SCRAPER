@@ -1,4 +1,5 @@
 import { CsvDatasetUrlRecord, CsvUrlStatus } from '../types';
+import { parseSubscriberCount } from './youtubeParser';
 
 export interface ImportedCsvRow {
   id: string;
@@ -33,6 +34,66 @@ export interface NormalizedYouTubeUrl {
   videoId?: string;
   channelHandle?: string;
   channelId?: string;
+  invalidReason?: string;
+}
+
+/**
+ * Extracts a candidate URL or channel handle from a cell value.
+ * Handles Excel/Google Sheets =HYPERLINK("...", "..."), Markdown [text](url),
+ * embedded links in text, bare @handles, angle brackets <...>, and removes zero-width spaces.
+ */
+export function extractUrlFromCell(rawCell: unknown): string {
+  if (rawCell === null || rawCell === undefined) return '';
+  let str = String(rawCell).replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!str) return '';
+
+  // Extract from Google Sheets empty string formula ="" or =''
+  if (/^=(?:""|'')$/.test(str)) {
+    return '';
+  }
+
+  // If formula result is string literal like ="https://..."
+  const formulaStrMatch = str.match(/^=\s*["']([^"']*)["']$/);
+  if (formulaStrMatch) {
+    const inner = formulaStrMatch[1].trim();
+    if (!inner) return '';
+    str = inner;
+  }
+
+  // Extract from Google Sheets / Excel =HYPERLINK("https://...", "...")
+  const hyperlinkMatch = str.match(/=HYPERLINK\(\s*["']([^"']*)["']/i);
+  if (hyperlinkMatch) {
+    const target = hyperlinkMatch[1].trim();
+    if (!target) return '';
+    return target;
+  }
+
+  // Extract from Markdown [text](https://...)
+  const mdMatch = str.match(/\[.*?\]\((https?:\/\/[^\)]+)\)/i);
+  if (mdMatch && mdMatch[1]) {
+    return mdMatch[1].trim();
+  }
+
+  // Strip surrounding quotes or angle brackets
+  str = str.replace(/^["'<]+|['">]+$/g, '').trim();
+
+  // If cell contains embedded URL within text (e.g. "YouTube: https://www.youtube.com/@mkbhd")
+  const urlInTextMatch = str.match(/(https?:\/\/[^\s"',]+)/i);
+  if (urlInTextMatch && urlInTextMatch[1]) {
+    return urlInTextMatch[1].trim();
+  }
+
+  // If cell is a standalone handle like @channel
+  if (/^@[a-zA-Z0-9_\-.]+$/.test(str)) {
+    return `https://www.youtube.com/${str}`;
+  }
+
+  // If cell starts with youtube.com or youtu.be without protocol
+  if (/^(?:www\.)?(?:youtube\.com|youtu\.be)\//i.test(str)) {
+    return `https://${str}`;
+  }
+
+  return str;
 }
 
 export function normalizeYouTubeUrl(rawInput: string): NormalizedYouTubeUrl {
@@ -43,10 +104,12 @@ export function normalizeYouTubeUrl(rawInput: string): NormalizedYouTubeUrl {
       normalizedUrl: '',
       canonicalId: '',
       type: 'other',
+      invalidReason: 'Missing URL: Empty URL cell in source row',
     };
   }
 
-  let clean = rawInput.trim();
+  const extracted = extractUrlFromCell(rawInput);
+  let clean = extracted.trim();
   if (!clean) {
     return {
       isValid: false,
@@ -54,6 +117,31 @@ export function normalizeYouTubeUrl(rawInput: string): NormalizedYouTubeUrl {
       normalizedUrl: '',
       canonicalId: '',
       type: 'other',
+      invalidReason: 'Missing URL: Empty URL cell in source row',
+    };
+  }
+
+  // Reject malformed protocols like httppp:// or ftp://
+  if (/^[a-zA-Z0-9+.-]+:\/\//i.test(clean) && !/^https?:\/\//i.test(clean)) {
+    return {
+      isValid: false,
+      rawUrl: rawInput,
+      normalizedUrl: clean,
+      canonicalId: '',
+      type: 'other',
+      invalidReason: `Malformed URL: Unsupported or broken protocol "${clean.split('://')[0]}://"`,
+    };
+  }
+
+  // Reject malformed URL syntax with triple slash without host like https:///
+  if (/^https?:\/\/\//i.test(clean)) {
+    return {
+      isValid: false,
+      rawUrl: rawInput,
+      normalizedUrl: clean,
+      canonicalId: '',
+      type: 'other',
+      invalidReason: 'Malformed URL: Invalid syntax with empty host (https:///)',
     };
   }
 
@@ -66,22 +154,56 @@ export function normalizeYouTubeUrl(rawInput: string): NormalizedYouTubeUrl {
     const parsed = new URL(clean);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
 
+    if (!host) {
+      return {
+        isValid: false,
+        rawUrl: rawInput,
+        normalizedUrl: clean,
+        canonicalId: '',
+        type: 'other',
+        invalidReason: 'Malformed URL: Hostname is missing',
+      };
+    }
+
     // Is it a YouTube domain?
     const isYouTube = host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtu.be';
 
     if (!isYouTube) {
-      // General web URL
-      const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, '') + (parsed.search ? parsed.search : '');
       return {
-        isValid: true,
+        isValid: false,
         rawUrl: rawInput,
-        normalizedUrl: normalized,
-        canonicalId: normalized.toLowerCase(),
+        normalizedUrl: clean,
+        canonicalId: clean.toLowerCase(),
         type: 'other',
+        invalidReason: `Non-YouTube domain: "${host}" (expected youtube.com or youtu.be)`,
       };
     }
 
     const pathname = parsed.pathname;
+
+    // Reject bare YouTube root domain without creator/video path
+    if (pathname === '/' || pathname === '') {
+      return {
+        isValid: false,
+        rawUrl: rawInput,
+        normalizedUrl: clean,
+        canonicalId: '',
+        type: 'other',
+        invalidReason: 'Incomplete YouTube URL: Root domain without channel handle or video ID',
+      };
+    }
+
+    // Reject search results URL
+    if (pathname.startsWith('/results')) {
+      return {
+        isValid: false,
+        rawUrl: rawInput,
+        normalizedUrl: clean,
+        canonicalId: '',
+        type: 'other',
+        invalidReason: 'Search query URL: Not a direct channel or video link',
+      };
+    }
 
     // A. youtu.be shortlinks (e.g. youtu.be/dQw4w9WgXcQ)
     if (host === 'youtu.be') {
@@ -172,22 +294,32 @@ export function normalizeYouTubeUrl(rawInput: string): NormalizedYouTubeUrl {
 
     // Fallback YouTube generic
     const cleanPath = pathname.replace(/\/+$/, '');
+    if (cleanPath.length > 1) {
+      return {
+        isValid: true,
+        rawUrl: rawInput,
+        normalizedUrl: `https://www.youtube.com${cleanPath}`,
+        canonicalId: `yt_${cleanPath.toLowerCase()}`,
+        type: 'other',
+      };
+    }
+
     return {
-      isValid: true,
+      isValid: false,
       rawUrl: rawInput,
-      normalizedUrl: `https://www.youtube.com${cleanPath}`,
-      canonicalId: `yt_${cleanPath.toLowerCase()}`,
+      normalizedUrl: clean,
+      canonicalId: '',
       type: 'other',
+      invalidReason: 'Malformed YouTube URL: Unrecognized path structure',
     };
   } catch {
-    // If URL constructor fails, simple string cleanup
-    let fallback = clean.replace(/\/+$/, '');
     return {
-      isValid: fallback.includes('youtube.com') || fallback.includes('youtu.be') || fallback.startsWith('http'),
+      isValid: false,
       rawUrl: rawInput,
-      normalizedUrl: fallback,
-      canonicalId: fallback.toLowerCase(),
+      normalizedUrl: clean,
+      canonicalId: clean.toLowerCase(),
       type: 'other',
+      invalidReason: 'Malformed URL: Failed URL constructor parsing',
     };
   }
 }
@@ -213,59 +345,74 @@ export function parseRawPastedUrls(text: string, datasetId: string): {
   records: CsvDatasetUrlRecord[];
 } {
   const lines = text.split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
-  const headers = ['URL', 'Canonical ID', 'Type'];
+  const headers = ['URL', 'Canonical ID', 'Type', 'Status'];
   const rows: string[][] = [];
   const records: CsvDatasetUrlRecord[] = [];
 
   const seenCanonicalIds = new Set<string>();
+  const seenCanonicalFirstRow = new Map<string, number>();
 
-  lines.forEach((line) => {
-    // Check if line has commas/tabs, if so take first item that looks like a URL or line itself
+  lines.forEach((line, idx) => {
+    const rowNumber = idx + 1; // Strictly sequential 1-based index
     const parts = line.split(/[,\t\s]+/);
-    const candidate = parts.find((p) => p.includes('youtube.com') || p.includes('youtu.be') || p.startsWith('http')) || line;
-    
-    const norm = normalizeYouTubeUrl(candidate);
-    if (!norm.isValid) return;
+    const candidate = parts.find((p) => p.includes('youtube.com') || p.includes('youtu.be') || p.startsWith('http') || p.startsWith('@')) || line;
 
-    // Duplicate URL within same paste prevention
-    if (seenCanonicalIds.has(norm.canonicalId)) return;
-    seenCanonicalIds.add(norm.canonicalId);
+    const extracted = extractUrlFromCell(candidate);
+    const norm = normalizeYouTubeUrl(extracted);
 
-    const rowNumber = records.length + 1;
-    const rowId = `url_${datasetId}_${rowNumber}_${Math.random().toString(36).substring(2, 6)}`;
+    let status: CsvUrlStatus = 'PENDING';
+    let isDup = false;
+    let dupRow: number | undefined;
+    let invReason: string | undefined;
 
-    let title: string | undefined;
-    let channelName: string | undefined;
-
-    if (norm.type === 'handle' && norm.channelHandle) {
-      channelName = norm.channelHandle;
-    } else if (norm.type === 'video') {
-      title = `YouTube Video (${norm.videoId})`;
+    if (!norm.isValid) {
+      status = 'INVALID';
+      invReason = norm.invalidReason || 'Invalid URL';
+    } else {
+      const canonicalKey = norm.canonicalId || norm.normalizedUrl;
+      if (seenCanonicalIds.has(canonicalKey)) {
+        isDup = true;
+        dupRow = seenCanonicalFirstRow.get(canonicalKey);
+        invReason = `Duplicate URL: Matches Row #${dupRow}`;
+      } else {
+        seenCanonicalIds.add(canonicalKey);
+        seenCanonicalFirstRow.set(canonicalKey, rowNumber);
+      }
     }
 
+    const rowId = `url_${datasetId}_row_${rowNumber}`;
     records.push({
       id: rowId,
       datasetId,
       rowNumber,
+      sourceRowIndex: rowNumber,
       rawUrl: candidate,
-      normalizedUrl: norm.normalizedUrl,
-      canonicalId: norm.canonicalId,
-      status: 'PENDING',
+      normalizedUrl: norm.normalizedUrl || candidate,
+      canonicalId: norm.canonicalId || undefined,
+      status,
       openedAt: null,
-      failedReason: null,
-      title,
-      channelName,
-      rawFields: [candidate, norm.canonicalId, norm.type],
+      failedReason: norm.isValid ? null : invReason,
+      isValidUrl: norm.isValid,
+      isDuplicate: isDup,
+      duplicateOfRow: dupRow,
+      invalidReason: invReason,
+      subscriberCount: null,
+      subscriberCountVerified: false,
+      subscriberCountSource: undefined,
+      subscriberStatus: 'UNKNOWN',
+      rejectionReason: isDup ? `Duplicate URL: Matches Row #${dupRow}` : 'SUBSCRIBER COUNT UNKNOWN: Live verification needed',
+      channelName: norm.channelHandle || (norm.type === 'video' ? `Video (${norm.videoId})` : `Row #${rowNumber}`),
+      rawFields: [candidate, norm.canonicalId || '', norm.type, status],
     });
 
-    rows.push([candidate, norm.canonicalId, norm.type]);
+    rows.push([candidate, norm.canonicalId || '', norm.type, status]);
   });
 
   return { headers, rows, records };
 }
 
 // ---------------------------------------------------------------------------
-// 3. Extract Structured Dataset URL Records with Normalization
+// 3. Extract Structured Dataset URL Records with Normalization & Strict Serial Order
 // ---------------------------------------------------------------------------
 export function extractDatasetUrlRecords(
   headers: string[],
@@ -275,8 +422,9 @@ export function extractDatasetUrlRecords(
 ): CsvDatasetUrlRecord[] {
   const records: CsvDatasetUrlRecord[] = [];
   const seenCanonical = new Set<string>();
+  const seenCanonicalFirstRow = new Map<string, number>();
 
-  // Helper column detector
+  // Helper column detector with comprehensive column alias matching
   let titleCol = -1;
   let channelCol = -1;
   let emailCol = -1;
@@ -284,50 +432,178 @@ export function extractDatasetUrlRecords(
   let subCol = -1;
 
   headers.forEach((h, idx) => {
-    const lower = h.toLowerCase();
-    if (lower.includes('title')) titleCol = idx;
-    else if (lower.includes('channel') || lower.includes('creator') || lower.includes('author')) channelCol = idx;
+    const lower = h.toLowerCase().trim();
+    const clean = lower.replace(/[\s_-]+/g, '');
+    if (lower.includes('title') || lower.includes('video')) titleCol = idx;
+    else if (lower.includes('channel') || lower.includes('creator') || lower.includes('author') || lower.includes('name')) channelCol = idx;
     else if (lower.includes('email') || lower.includes('contact')) emailCol = idx;
     else if (lower.includes('niche') || lower.includes('category')) nicheCol = idx;
-    else if (lower.includes('subscriber') || lower.includes('subs')) subCol = idx;
+    else if (
+      clean.includes('subscriber') ||
+      clean.includes('subs') ||
+      clean.includes('followers') ||
+      clean.includes('audience')
+    ) {
+      subCol = idx;
+    }
   });
 
   rows.forEach((row, rowIdx) => {
-    const rawUrl = row[urlColIndex] || '';
+    const sourceRowIndex = rowIdx + 2; // Account for header row in original sheet
+    const rowNumber = rowIdx + 1; // 1-based sequential lead row index (immutable source spreadsheet order)
+
+    const rawUrlCell = row[urlColIndex] !== undefined ? String(row[urlColIndex]) : '';
 
     // Check if valid URL or line
-    let url = rawUrl.trim();
+    let url = extractUrlFromCell(rawUrlCell);
+
     if (!url) {
-      const foundInRow = row.find((cell) => cell.includes('http://') || cell.includes('https://') || cell.includes('youtube.com') || cell.includes('youtu.be'));
-      if (foundInRow) url = foundInRow.trim();
+      // Look across all other columns in this row for any YouTube URL, @handle, or web link
+      for (let cIdx = 0; cIdx < row.length; cIdx++) {
+        if (cIdx === urlColIndex) continue;
+        const cellCandidate = extractUrlFromCell(row[cIdx]);
+        if (cellCandidate && (cellCandidate.includes('youtube.com') || cellCandidate.includes('youtu.be') || cellCandidate.startsWith('@'))) {
+          url = cellCandidate;
+          break;
+        }
+      }
     }
 
-    if (!url) return; // Skip rows without any URL
+    const title = titleCol >= 0 && row[titleCol] ? String(row[titleCol]).trim() : undefined;
+    const channelName = channelCol >= 0 && row[channelCol] ? String(row[channelCol]).trim() : undefined;
+    const contactEmail = emailCol >= 0 && row[emailCol] ? String(row[emailCol]).trim() : undefined;
+    const niche = nicheCol >= 0 && row[nicheCol] ? String(row[nicheCol]).trim() : undefined;
+    const subscribers = subCol >= 0 && row[subCol] ? String(row[subCol]).trim() : undefined;
 
+    // Subscriber Count Parsing & Classification (Part 2: Threshold >= 1000)
+    let parsedSubs: number | null = null;
+    let subscriberCountVerified = false;
+    let subscriberStatus: 'QUALIFIED' | 'BELOW_THRESHOLD' | 'UNKNOWN' = 'UNKNOWN';
+    let subscriberRejectionReason: string | undefined = undefined;
+
+    if (subscribers) {
+      const parsed = parseSubscriberCount(subscribers);
+      if (parsed !== null && !isNaN(parsed)) {
+        parsedSubs = parsed;
+        subscriberCountVerified = true;
+        if (parsed >= 1000) {
+          subscriberStatus = 'QUALIFIED';
+        } else {
+          subscriberStatus = 'BELOW_THRESHOLD';
+          subscriberRejectionReason = `REJECTED — BELOW SUBSCRIBER THRESHOLD (${parsed.toLocaleString()} subscribers < 1,000)`;
+        }
+      } else {
+        subscriberStatus = 'UNKNOWN';
+        subscriberRejectionReason = 'SUBSCRIBER COUNT UNKNOWN: Non-numeric subscriber value';
+      }
+    } else {
+      subscriberStatus = 'UNKNOWN';
+      subscriberRejectionReason = 'SUBSCRIBER COUNT UNKNOWN: No subscriber count column/value';
+    }
+
+    const rowId = `url_${datasetId}_row_${rowNumber}`;
+
+    // 1. Missing / Blank URL
+    if (!url) {
+      records.push({
+        id: rowId,
+        datasetId,
+        rowNumber,
+        sourceRowIndex,
+        rawUrl: '',
+        normalizedUrl: '',
+        status: 'INVALID',
+        openedAt: null,
+        failedReason: 'Missing URL: Empty URL cell in source row',
+        isValidUrl: false,
+        isDuplicate: false,
+        invalidReason: 'Missing URL',
+        subscriberCount: parsedSubs,
+        subscriberCountVerified,
+        subscriberCountSource: parsedSubs !== null ? 'source_spreadsheet' : undefined,
+        subscriberStatus,
+        rejectionReason: 'Missing URL',
+        title,
+        channelName: channelName || (title ? title : `Lead Row #${rowNumber}`),
+        contactEmail,
+        niche,
+        subscribers,
+        rawFields: row,
+      });
+      return;
+    }
+
+    // 2. Normalize and Validate URL
     const norm = normalizeYouTubeUrl(url);
 
-    // Duplicate canonical protection across import
-    if (norm.canonicalId && seenCanonical.has(norm.canonicalId)) {
-      return; // Skip duplicate canonical resource
+    if (!norm.isValid) {
+      records.push({
+        id: rowId,
+        datasetId,
+        rowNumber,
+        sourceRowIndex,
+        rawUrl: url,
+        normalizedUrl: norm.normalizedUrl || url,
+        canonicalId: norm.canonicalId || undefined,
+        status: 'INVALID',
+        openedAt: null,
+        failedReason: norm.invalidReason || 'Invalid URL format',
+        isValidUrl: false,
+        isDuplicate: false,
+        invalidReason: norm.invalidReason || 'Invalid URL',
+        subscriberCount: parsedSubs,
+        subscriberCountVerified,
+        subscriberCountSource: parsedSubs !== null ? 'source_spreadsheet' : undefined,
+        subscriberStatus,
+        rejectionReason: norm.invalidReason || 'Invalid URL',
+        title,
+        channelName: channelName || (title ? title : `Lead Row #${rowNumber}`),
+        contactEmail,
+        niche,
+        subscribers,
+        rawFields: row,
+      });
+      return;
     }
-    if (norm.canonicalId) seenCanonical.add(norm.canonicalId);
 
-    const title = titleCol >= 0 && row[titleCol] ? row[titleCol].trim() : undefined;
-    const channelName = channelCol >= 0 && row[channelCol] ? row[channelCol].trim() : undefined;
-    const contactEmail = emailCol >= 0 && row[emailCol] ? row[emailCol].trim() : undefined;
-    const niche = nicheCol >= 0 && row[nicheCol] ? row[nicheCol].trim() : undefined;
-    const subscribers = subCol >= 0 && row[subCol] ? row[subCol].trim() : undefined;
+    // 3. Valid URL - Check Duplicate (First occurrence survives based on spreadsheet order)
+    const canonicalKey = norm.canonicalId || norm.normalizedUrl;
+    const isDup = seenCanonical.has(canonicalKey);
+    let duplicateOfRow: number | undefined;
+
+    if (isDup) {
+      duplicateOfRow = seenCanonicalFirstRow.get(canonicalKey);
+    } else {
+      seenCanonical.add(canonicalKey);
+      seenCanonicalFirstRow.set(canonicalKey, rowNumber);
+    }
+
+    const finalRejectionReason = isDup
+      ? `Duplicate URL: Matches Row #${duplicateOfRow}`
+      : subscriberStatus !== 'QUALIFIED'
+      ? subscriberRejectionReason
+      : undefined;
 
     records.push({
-      id: `url_${datasetId}_${records.length + 1}_${Math.random().toString(36).substring(2, 6)}`,
+      id: rowId,
       datasetId,
-      rowNumber: records.length + 1,
+      rowNumber,
+      sourceRowIndex,
       rawUrl: url,
-      normalizedUrl: norm.normalizedUrl || url,
+      normalizedUrl: norm.normalizedUrl,
       canonicalId: norm.canonicalId,
       status: 'PENDING',
       openedAt: null,
       failedReason: null,
+      isValidUrl: true,
+      isDuplicate: isDup,
+      duplicateOfRow,
+      invalidReason: isDup ? `Duplicate URL: Matches Row #${duplicateOfRow}` : undefined,
+      subscriberCount: parsedSubs,
+      subscriberCountVerified,
+      subscriberCountSource: parsedSubs !== null ? 'source_spreadsheet' : undefined,
+      subscriberStatus,
+      rejectionReason: finalRejectionReason,
       title,
       channelName: channelName || (norm.channelHandle ? norm.channelHandle : undefined),
       contactEmail,
@@ -342,93 +618,95 @@ export function extractDatasetUrlRecords(
 
 // Simple robust CSV parser handling quoted fields, commas, tabs, and line breaks
 export function parseCsvContent(csvText: string): { headers: string[]; rows: string[][] } {
-  const lines: string[] = [];
-  let cur = '';
+  if (!csvText || !csvText.trim()) {
+    return { headers: [], rows: [] };
+  }
+
+  // Strip BOM if present
+  let text = csvText;
+  if (text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+
+  // Normalize line endings to \n
+  text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // Determine delimiter: comma or tab or semicolon from first sample lines
+  let delimiter = ',';
+  const sampleLines = text.split('\n').filter((l) => l.trim().length > 0).slice(0, 5);
+  if (sampleLines.length > 0) {
+    const commaCount = sampleLines.reduce((acc, l) => acc + (l.match(/,/g) || []).length, 0);
+    const tabCount = sampleLines.reduce((acc, l) => acc + (l.match(/\t/g) || []).length, 0);
+    const semiCount = sampleLines.reduce((acc, l) => acc + (l.match(/;/g) || []).length, 0);
+    if (tabCount > commaCount && tabCount > semiCount) delimiter = '\t';
+    else if (semiCount > commaCount && semiCount > tabCount) delimiter = ';';
+  }
+
+  const allRows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = '';
   let inQuotes = false;
 
-  for (let i = 0; i < csvText.length; i++) {
-    const char = csvText[i];
-    const nextChar = csvText[i + 1];
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const nextChar = text[i + 1];
 
     if (char === '"') {
       if (inQuotes && nextChar === '"') {
-        cur += '"';
+        currentField += '"';
         i++; // skip escaped quote
       } else {
         inQuotes = !inQuotes;
       }
-    } else if ((char === '\n' || char === '\r') && !inQuotes) {
-      if (char === '\r' && nextChar === '\n') {
-        i++; // handle \r\n
-      }
-      lines.push(cur);
-      cur = '';
+    } else if (char === delimiter && !inQuotes) {
+      currentRow.push(currentField.trim());
+      currentField = '';
+    } else if (char === '\n' && !inQuotes) {
+      currentRow.push(currentField.trim());
+      currentField = '';
+      allRows.push(currentRow);
+      currentRow = [];
     } else {
-      cur += char;
+      currentField += char;
     }
   }
-  if (cur.length > 0) {
-    lines.push(cur);
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField.trim());
+    allRows.push(currentRow);
   }
 
-  // Filter out empty lines
-  const nonEmpties = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpties.length === 0) {
+  // Remove completely empty trailing rows produced by a final newline at EOF
+  while (allRows.length > 0) {
+    const lastRow = allRows[allRows.length - 1];
+    const isAllEmpty = lastRow.length === 0 || (lastRow.length === 1 && lastRow[0] === '');
+    if (isAllEmpty) {
+      allRows.pop();
+    } else {
+      break;
+    }
+  }
+
+  if (allRows.length === 0) {
     return { headers: [], rows: [] };
   }
 
-  // Determine delimiter: comma or tab or semicolon
-  const sampleLine = nonEmpties[0];
-  let delimiter = ',';
-  if (sampleLine.includes('\t')) {
-    delimiter = '\t';
-  } else if (!sampleLine.includes(',') && sampleLine.includes(';')) {
-    delimiter = ';';
-  }
-
-  const parseLine = (line: string): string[] => {
-    const fields: string[] = [];
-    let field = '';
-    let inside = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      const nc = line[i + 1];
-
-      if (c === '"') {
-        if (inside && nc === '"') {
-          field += '"';
-          i++;
-        } else {
-          inside = !inside;
-        }
-      } else if (c === delimiter && !inside) {
-        fields.push(field.trim());
-        field = '';
-      } else {
-        field += c;
-      }
-    }
-    fields.push(field.trim());
-    return fields;
-  };
-
-  const parsedLines = nonEmpties.map(parseLine);
-  if (parsedLines.length === 0) return { headers: [], rows: [] };
-
   // Check if first line is a header
-  const firstLine = parsedLines[0];
-  const hasUrlInFirstLine = firstLine.some((f) => f.includes('http://') || f.includes('https://') || f.includes('youtube.com') || f.includes('youtu.be'));
+  const firstRow = allRows[0];
+  const hasUrlInFirstRow = firstRow.some((cell) => {
+    const c = cell.toLowerCase();
+    return c.includes('youtube.com/') || c.includes('youtu.be/') || c.startsWith('http://') || c.startsWith('https://');
+  });
 
   let headers: string[] = [];
   let rows: string[][] = [];
 
-  if (!hasUrlInFirstLine) {
-    headers = firstLine;
-    rows = parsedLines.slice(1);
+  if (!hasUrlInFirstRow && allRows.length > 1) {
+    headers = firstRow;
+    rows = allRows.slice(1);
   } else {
-    headers = firstLine.map((_, idx) => `Column ${String.fromCharCode(65 + (idx % 26))}`);
-    rows = parsedLines;
+    headers = firstRow.map((_, idx) => `Column ${String.fromCharCode(65 + (idx % 26))}`);
+    rows = allRows;
   }
 
   return { headers, rows };

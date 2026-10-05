@@ -64,13 +64,14 @@ export interface TabOpenerConfig {
 }
 
 // --- Persistent CSV & URL History Types ---
-export type CsvUrlStatus = 'PENDING' | 'OPENED' | 'FAILED' | 'SKIPPED';
+export type CsvUrlStatus = 'PENDING' | 'OPENED' | 'FAILED' | 'SKIPPED' | 'INVALID';
 export type CsvDatasetStatus = 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'PAUSED';
 
 export interface CsvDatasetUrlRecord {
   id: string; // Unique URL item ID (e.g. `url_${datasetId}_${idx}`)
   datasetId: string;
-  rowNumber: number;
+  rowNumber: number; // 1-based sequential lead row index
+  sourceRowIndex?: number; // 1-based index in the original source spreadsheet
   rawUrl: string;
   normalizedUrl: string;
   canonicalId?: string; // canonical channel ID / handle / video ID
@@ -81,8 +82,18 @@ export interface CsvDatasetUrlRecord {
   channelName?: string;
   contactEmail?: string;
   niche?: string;
-  subscribers?: string;
+  subscribers?: string | number;
+  subscriberCount?: number | null; // Exact verified subscriber count
+  subscriberCountVerified?: boolean;
+  subscriberCountSource?: string;
+  subscriberStatus?: 'QUALIFIED' | 'BELOW_THRESHOLD' | 'UNKNOWN';
+  rejectionReason?: string;
   rawFields?: string[];
+  // Validation, Diagnostics & Deduplication:
+  isValidUrl?: boolean;
+  isDuplicate?: boolean;
+  duplicateOfRow?: number;
+  invalidReason?: string; // 'Missing URL' | 'Malformed / Invalid URL' | 'Duplicate URL' | etc.
   // Linking to scraping / lead verification (Requirement 10):
   channelId?: string;
   scrapingStatus?: 'NOT_SCRAPED' | 'DISCOVERED' | 'QUALIFIED_LEAD' | 'VERIFIED';
@@ -98,9 +109,16 @@ export interface CsvDataset {
   importedAt: string; // ISO date
   updatedAt: string;
   headers: string[];
-  totalRows: number;
-  totalUrls: number;
-  validUrls: number;
+  totalRows: number; // Complete source rows loaded from spreadsheet (e.g. 2949)
+  totalUrls: number; // Total openable valid URLs (e.g. 2934)
+  validUrls: number; // Valid URLs count (e.g. 2934)
+  uniqueUrls?: number; // Unique URLs count (e.g. 2934)
+  duplicateUrls?: number; // Duplicate source rows count
+  invalidUrls?: number; // Invalid or missing URLs count (e.g. 15)
+  under1kSubsCount?: number; // Rejected: subscriber_count < 1000
+  unknownSubsCount?: number; // Excluded: subscriber count unknown or unverified
+  qualifiedSubsCount?: number; // Channels with subscriber_count >= 1000
+  openableCount?: number; // Valid, qualified, non-duplicate channels in open queue
   openedCount: number;
   remainingCount: number;
   failedCount: number;
@@ -112,7 +130,7 @@ export interface CsvDataset {
   delayMs?: number;
   urlColumnIndex: number;
   contentHash: string; // For duplicate dataset detection (Requirement 3)
-  items: CsvDatasetUrlRecord[];
+  items: CsvDatasetUrlRecord[]; // ALL source rows preserved
 }
 
 export interface CsvDatasetSummary {
@@ -124,6 +142,13 @@ export interface CsvDatasetSummary {
   totalRows: number;
   totalUrls: number;
   validUrls: number;
+  uniqueUrls?: number;
+  duplicateUrls?: number;
+  invalidUrls?: number;
+  under1kSubsCount?: number;
+  unknownSubsCount?: number;
+  qualifiedSubsCount?: number;
+  openableCount?: number;
   openedCount: number;
   remainingCount: number;
   failedCount: number;
@@ -432,13 +457,19 @@ export interface DataAuditStats {
   countriesUnknown: number;
   avgSubscribers: number;
   avgViewsSampled: number;
+  // UI compatibility aliases
+  totalCreators?: number;
+  qualifiedLeads?: number;
+  verifiedCreators?: number;
+  emailFoundCount?: number;
+  invalidCreators?: number;
 }
 
 export interface LeadSettings {
   minSubscribers: number;
   maxSubscribers: number;
   minAvgViews: number;
-  minViewSampleSize: number;
+  minViewSampleSize?: number;
   minOpportunityScore: number;
   requireEmail: boolean;
   maxDaysSinceLastUpload: number;
@@ -596,8 +627,11 @@ export type EffectiveEngineState =
   | 'ERROR';
 
 export interface EngineStats {
-  status: 'RUNNING' | 'PAUSED' | 'STOPPED';
+  status: 'IDLE' | 'RUNNING' | 'PAUSED' | 'STOPPED' | 'STARTING';
   effectiveState: EffectiveEngineState;
+  startedAt?: string | null;
+  runtimeSeconds?: number;
+  currentRunId?: string | null;
   mode: EngineDiscoveryMode;
   browserMode: 'live' | 'headless';
   maxWorkers: number;
@@ -616,8 +650,10 @@ export interface EngineStats {
   musicFiltered?: number;
   errorsCount: number;
   lastCycleAt: string;
-  recommendationConfig: RecommendationGraphConfig;
-  graphStats: GraphStats;
+  recommendationConfig?: RecommendationGraphConfig;
+  graphStats?: GraphStats;
+  connectedWorkers?: number;
+  desiredWorkers?: number;
 }
 
 export interface CountryLeadStat {

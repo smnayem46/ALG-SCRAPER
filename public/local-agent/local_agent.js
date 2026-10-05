@@ -25,15 +25,783 @@ try {
   puppeteer = null;
 }
 
+// Local SQLite Leads Database (E:\scraper\data\youtube_leads.db)
+const sqliteLeadsDb = require('./sqlite_leads_db.js');
+try {
+  const runsDir = typeof sqliteLeadsDb.ensureRunsDirectory === 'function'
+    ? sqliteLeadsDb.ensureRunsDirectory()
+    : (typeof sqliteLeadsDb.resolveRunsDir === 'function' ? sqliteLeadsDb.resolveRunsDir() : null);
+  if (runsDir) {
+    console.log(`[Runs] 📁 Per-run CSV storage directory ready: ${runsDir}`);
+  }
+  const sqliteStats = sqliteLeadsDb.getStats();
+  console.log(`[SQLite] 🗄️ Local leads database ready: ${sqliteStats.dbPath} (${sqliteStats.totalCreators} creators, ${sqliteStats.qualifiedCount} leads)`);
+} catch (e) {
+  console.error(`[SQLite] ❌ ERROR loading ./sqlite_leads_db.js: ${e.message}`);
+}
+
+// ============================================================
+// REAL YOUTUBE DATA PARSERS — NO SYNTHETIC FALLBACKS
+// ============================================================
+
+function parseSubscriberCount(text) {
+  if (!text || typeof text !== "string") return null;
+
+  const clean = text
+    .replace(/,/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+  // Examples:
+  // 11.5K subscribers -> 11500
+  // 1.25M subscribers -> 1250000
+  // 999 subscribers -> 999
+
+  const match = clean.match(
+    /([\d]+(?:\.[\d]+)?)\s*([kmb])?\s*(?:subscribers?|subs?)?/i
+  );
+
+  if (!match) return null;
+
+  const value = Number.parseFloat(match[1]);
+  if (!Number.isFinite(value)) return null;
+
+  const suffix = (match[2] || "").toLowerCase();
+
+  let multiplier = 1;
+
+  if (suffix === "k") multiplier = 1_000;
+  if (suffix === "m") multiplier = 1_000_000;
+  if (suffix === "b") multiplier = 1_000_000_000;
+
+  return Math.round(value * multiplier);
+}
+
+
+function extractAuthenticEmail(text) {
+  if (!text || typeof text !== "string") return null;
+
+  const matches = text.match(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+  );
+
+  if (!matches) return null;
+
+  for (const raw of matches) {
+    const email = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^[<("'`]+/, "")
+      .replace(/[>),."'`]+$/, "");
+
+    if (!email) continue;
+
+    // Reject obvious non-contact/system addresses.
+    if (
+      email.endsWith(".png") ||
+      email.endsWith(".jpg") ||
+      email.endsWith(".jpeg") ||
+      email.endsWith(".gif") ||
+      email.endsWith(".webp") ||
+      email.includes("example.com") ||
+      email.includes("domain.com") ||
+      email.includes("sentry.io") ||
+      email.includes("wixpress") ||
+      email.includes("youtube.com")
+    ) {
+      continue;
+    }
+
+    return email;
+  }
+
+  return null;
+}
+
+
+function normalizeCountry(value) {
+  if (!value || typeof value !== "string") return null;
+
+  const country = value.trim();
+
+  if (/^india$/i.test(country)) return "India";
+  if (/^bangladesh$/i.test(country)) return "Bangladesh";
+
+  return country || null;
+}
+
+// ============================================================
+// SEARCH RESULT DISCOVERY (NOT VERIFICATION)
+// SEARCH RESULT -> channel URL -> OPEN CHANNEL -> READ REAL CHANNEL PAGE -> VERIFY
+// ============================================================
+
+function createSearchResult({
+  chanName,
+  cleanHandle,
+  vTitle,
+  vId,
+  keyword,
+}) {
+  return {
+    channelName: chanName,
+    channelUrl: `https://www.youtube.com/${cleanHandle}`,
+    handle: cleanHandle,
+
+    sampleVideoTitle: vTitle,
+    sampleVideoUrl: `https://www.youtube.com/watch?v=${vId}`,
+
+    sourceKeyword: keyword,
+
+    // IMPORTANT:
+    // Search results do NOT establish verified subscriber count,
+    // country, or email.
+    subscriberCount: null,
+    subscriberCountVerified: false,
+
+    publicBusinessEmail: null,
+    emailVerified: false,
+
+    country: null,
+    countryVerified: false,
+  };
+}
+
+async function verifyRealYouTubeChannel(page, channelUrl) {
+  const result = {
+    success: false,
+
+    channelName: null,
+    channelUrl: null,
+    handle: null,
+
+    subscriberCount: null,
+    subscriberCountVerified: false,
+    subscriberTextObserved: null,
+
+    country: null,
+    countryVerified: false,
+    countrySource: null,
+
+    publicBusinessEmail: null,
+    emailVerified: false,
+    emailSource: null,
+    emailSourceUrl: null,
+
+    reason: null
+  };
+
+  try {
+    console.log(
+      `[VERIFY] Opening real channel: ${channelUrl}`
+    );
+
+    await page.goto(channelUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: 45000
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 2500));
+
+    // --------------------------------------------------------
+    // CHANNEL NAME
+    // --------------------------------------------------------
+
+    result.channelName = await page.evaluate(() => {
+      const selectors = [
+        "#channel-name yt-formatted-string",
+        "#channel-name",
+        "ytd-channel-name #text",
+        "ytd-c4-tabbed-header-renderer #channel-name"
+      ];
+
+      for (const selector of selectors) {
+        const el = document.querySelector(selector);
+        const text = el?.textContent?.trim();
+
+        if (text) return text;
+      }
+
+      return null;
+    });
+
+    // --------------------------------------------------------
+    // HANDLE
+    // --------------------------------------------------------
+
+    result.handle = await page.evaluate(() => {
+      const match = location.pathname.match(
+        /\/(@[^/?]+)/i
+      );
+
+      return match ? match[1] : null;
+    });
+
+    result.channelUrl = page.url();
+
+    // --------------------------------------------------------
+    // REAL SUBSCRIBER COUNT
+    // --------------------------------------------------------
+
+    const subscriberText = await page.evaluate(() => {
+      const candidates = [];
+
+      const selectors = [
+        "#subscriber-count",
+        "#channel-subheader #subscriber-count",
+        "yt-content-metadata-view-model",
+        "yt-formatted-string"
+      ];
+
+      for (const selector of selectors) {
+        document.querySelectorAll(selector).forEach(el => {
+          const text = el.textContent?.trim();
+
+          if (
+            text &&
+            /subscriber/i.test(text)
+          ) {
+            candidates.push(text);
+          }
+        });
+      }
+
+      return candidates[0] || null;
+    });
+
+    result.subscriberTextObserved = subscriberText;
+
+    const parsedSubscribers =
+      parseSubscriberCount(subscriberText);
+
+    if (parsedSubscribers !== null) {
+      result.subscriberCount = parsedSubscribers;
+      result.subscriberCountVerified = true;
+
+      console.log(
+        `[VERIFY] Subscribers: ${subscriberText} -> ${parsedSubscribers}`
+      );
+    } else {
+      console.log(
+        "[VERIFY] Subscriber count not publicly observable"
+      );
+    }
+
+    // --------------------------------------------------------
+    // REAL CHANNEL DESCRIPTION
+    // --------------------------------------------------------
+
+    const description = await page.evaluate(() => {
+      const selectors = [
+        "#description",
+        "#description-container",
+        "ytd-about-channel-renderer",
+        "yt-attributed-string"
+      ];
+
+      const parts = [];
+
+      for (const selector of selectors) {
+        document.querySelectorAll(selector).forEach(el => {
+          const text = el.textContent?.trim();
+
+          if (text) {
+            parts.push(text);
+          }
+        });
+      }
+
+      return [...new Set(parts)].join("\n");
+    });
+
+    // --------------------------------------------------------
+    // REAL EMAIL FROM DESCRIPTION
+    // --------------------------------------------------------
+
+    const email =
+      extractAuthenticEmail(description);
+
+    if (email) {
+      result.publicBusinessEmail = email;
+      result.emailVerified = true;
+      result.emailSource = "channel_description";
+      result.emailSourceUrl = result.channelUrl;
+
+      console.log(
+        `[VERIFY] Real email found: ${email}`
+      );
+    }
+
+    // --------------------------------------------------------
+    // REAL COUNTRY
+    // --------------------------------------------------------
+
+    // Only accept an explicitly displayed country.
+    const explicitCountry = await page.evaluate(() => {
+      const bodyText =
+        document.body?.innerText || "";
+
+      const lines = bodyText
+        .split(/\r?\n/)
+        .map(x => x.trim())
+        .filter(Boolean);
+
+      // Look for the actual About "More info" section.
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+
+        if (
+          /^country$/i.test(line) ||
+          /^location$/i.test(line)
+        ) {
+          const next = lines[i + 1];
+
+          if (next) return next;
+        }
+      }
+
+      return null;
+    });
+
+    const country =
+      normalizeCountry(explicitCountry);
+
+    if (country) {
+      result.country = country;
+      result.countryVerified = true;
+      result.countrySource = "youtube_channel_page";
+
+      console.log(
+        `[VERIFY] Explicit country: ${country}`
+      );
+    }
+
+    result.success = true;
+
+    return result;
+
+  } catch (error) {
+    console.error(
+      `[VERIFY] Failed ${channelUrl}: ${error.message}`
+    );
+
+    result.reason = error.message;
+
+    return result;
+  }
+}
+
+// ============================================================
+// HARD COUNTRY EXCLUSION
+// ============================================================
+
+function checkHardCountryExclusion(verified, excludedCreators = []) {
+  if (
+    verified.country === "India" ||
+    verified.country === "Bangladesh"
+  ) {
+    const excludedCreator = {
+      channelName: verified.channelName,
+      channelUrl: verified.channelUrl,
+      handle: verified.handle,
+
+      country: verified.country,
+      countryVerified: true,
+      countrySource: verified.countrySource,
+
+      subscriberCount:
+        verified.subscriberCount,
+
+      subscriberCountVerified:
+        verified.subscriberCountVerified,
+
+      subscriberCountSource:
+        verified.subscriberCountVerified
+          ? "youtube_channel_page"
+          : null,
+
+      publicBusinessEmail:
+        verified.publicBusinessEmail,
+
+      emailVerified:
+        verified.emailVerified,
+
+      emailSource:
+        verified.emailSource,
+
+      exclusionReason:
+        verified.country === "India"
+          ? "COUNTRY_EXCLUDED_INDIA"
+          : "COUNTRY_EXCLUDED_BANGLADESH",
+
+      qualificationStatus: "EXCLUDED",
+
+      isLead: false
+    };
+
+    console.log(
+      `[EXCLUDED] ${verified.channelName} — ${verified.country}`
+    );
+
+    excludedCreators.push(excludedCreator);
+
+    return {
+      isExcluded: true,
+      excludedCreator
+    };
+  }
+
+  return {
+    isExcluded: false,
+    excludedCreator: null
+  };
+}
+
+// ============================================================
+// CREATOR QUALIFICATION AFTER VERIFICATION
+// ============================================================
+
+function buildQualifiedCreatorAfterVerification(verified, minSubscribers = 5000) {
+  const qualified =
+    verified.subscriberCountVerified &&
+    verified.subscriberCount !== null &&
+    verified.subscriberCount >= minSubscribers;
+
+  const creator = {
+    channelName: verified.channelName,
+    channelUrl: verified.channelUrl,
+    handle: verified.handle,
+
+    subscriberCount:
+      verified.subscriberCount,
+
+    subscriberCountVerified:
+      verified.subscriberCountVerified,
+
+    subscriberCountSource:
+      verified.subscriberCountVerified
+        ? "youtube_channel_page"
+        : null,
+
+    publicBusinessEmail:
+      verified.publicBusinessEmail,
+
+    emailVerified:
+      verified.emailVerified,
+
+    emailSource:
+      verified.emailSource,
+
+    emailSourceUrl:
+      verified.emailSourceUrl,
+
+    country:
+      verified.country || "Unknown",
+
+    countryVerified:
+      verified.countryVerified,
+
+    countrySource:
+      verified.countrySource,
+
+    isLead: qualified,
+
+    leadStatus:
+      qualified
+        ? "QUALIFIED"
+        : "DISCOVERED"
+  };
+
+  return creator;
+}
+
 // ---------------------------------------------------------------------------
-// Configuration
+// Configuration & Persistence
 // ---------------------------------------------------------------------------
-let SERVER_URL = 'http://localhost:3000';
+const DEFAULT_REMOTE_SERVER = 'http://localhost:3000';
+let SERVER_URL = process.env.SERVER_URL || DEFAULT_REMOTE_SERVER;
 let WORKERS_COUNT = 8;
 let HAS_CLI_WORKERS_OVERRIDE = false;
 let BROWSER_MODE = 'live'; // 'live' or 'headless'
 let IS_TEST_MODE = false;
 let TEST_KEYWORD = 'travel vlog Germany';
+
+// Directory for resilient offline result storage when network/DNS fails
+const PENDING_REPORTS_DIR = path.join(__dirname, 'pending_reports');
+try {
+  if (!fs.existsSync(PENDING_REPORTS_DIR)) {
+    fs.mkdirSync(PENDING_REPORTS_DIR, { recursive: true });
+  }
+} catch (e) {
+  console.warn(`[Local Agent] Note on pending_reports dir: ${e.message}`);
+}
+
+function savePendingReport(payload) {
+  try {
+    if (!fs.existsSync(PENDING_REPORTS_DIR)) {
+      fs.mkdirSync(PENDING_REPORTS_DIR, { recursive: true });
+    }
+    const filename = `pending_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.json`;
+    const filePath = path.join(PENDING_REPORTS_DIR, filename);
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+    console.log(`[PendingReports] 💾 Persisted ${payload.discoveredCreators?.length || 0} creators locally to: ${filePath}`);
+    return filePath;
+  } catch (e) {
+    console.error(`[PendingReports] ❌ Error saving pending report: ${e.message}`);
+    return null;
+  }
+}
+
+// Concurrency control & atomic file claim for pending reports
+let pendingReportsProcessing = false;
+let lastPendingCheckTime = 0;
+const PENDING_RECHECK_THROTTLE_MS = 1500;
+let pendingReportsTimer = null;
+
+function startPendingReportsProcessor(intervalMs = 5000) {
+  if (pendingReportsTimer) {
+    return;
+  }
+  // Initial check after startup
+  setTimeout(() => {
+    flushPendingReports().catch(() => {});
+  }, 1000);
+
+  pendingReportsTimer = setInterval(() => {
+    flushPendingReports().catch(() => {});
+  }, intervalMs);
+
+  if (pendingReportsTimer.unref) {
+    pendingReportsTimer.unref();
+  }
+}
+
+function stopPendingReportsProcessor() {
+  if (pendingReportsTimer) {
+    clearInterval(pendingReportsTimer);
+    pendingReportsTimer = null;
+  }
+}
+
+async function flushPendingReports(options = {}) {
+  const targetDir = options.dir || PENDING_REPORTS_DIR;
+  const targetServerUrl = options.serverUrl || SERVER_URL;
+  const requestFn = options.requestJsonFn || requestJson;
+  const isForce = options.force === true;
+
+  // 1. In-process processing lock (Requirement 8)
+  if (pendingReportsProcessing && !isForce) {
+    return { skipped: true, reason: 'Already in progress' };
+  }
+
+  // Throttle empty queue re-checks to prevent disk thrashing when multiple callers cycle
+  const now = Date.now();
+  if (!isForce && now - lastPendingCheckTime < PENDING_RECHECK_THROTTLE_MS) {
+    return { skipped: true, reason: 'Throttled' };
+  }
+
+  pendingReportsProcessing = true;
+  lastPendingCheckTime = now;
+
+  let processedCount = 0;
+  let claimedCount = 0;
+  let failedCount = 0;
+
+  try {
+    if (!fs.existsSync(targetDir)) {
+      return { processedCount: 0, claimedCount: 0, failedCount: 0 };
+    }
+
+    // Subdirectory for unrecoverable corrupted files (Requirement 6)
+    const failedDir = path.join(targetDir, 'failed');
+
+    // 2. Discover pending and stale processing files
+    let dirEntries = [];
+    try {
+      dirEntries = fs.readdirSync(targetDir);
+    } catch (e) {
+      if (e.code !== 'ENOENT') {
+        console.warn(`[PendingReports] Directory read note: ${e.message}`);
+      }
+      return { processedCount: 0, claimedCount: 0, failedCount: 0 };
+    }
+
+    // 3. Recover stale in-flight processing files from a prior crashed worker process (> 2 minutes old)
+    let hasRecovered = false;
+    for (const entry of dirEntries) {
+      if (entry.startsWith('processing_') && entry.endsWith('.json')) {
+        const procPath = path.join(targetDir, entry);
+        try {
+          const stats = fs.statSync(procPath);
+          const ageMs = Date.now() - stats.mtimeMs;
+          if (ageMs > 120000) { // 2 minutes
+            const restoredName = entry.replace(/^processing_/, 'pending_');
+            const restoredPath = path.join(targetDir, restoredName);
+            if (!fs.existsSync(restoredPath)) {
+              fs.renameSync(procPath, restoredPath);
+              hasRecovered = true;
+              console.log(`[PendingReports] 🔄 Recovered abandoned in-flight report: ${entry} -> ${restoredName}`);
+            } else {
+              fs.unlinkSync(procPath);
+            }
+          }
+        } catch {
+          // File may have been unlinked or renamed concurrently; safe to ignore
+        }
+      }
+    }
+
+    if (hasRecovered) {
+      try {
+        dirEntries = fs.readdirSync(targetDir);
+      } catch (_) {}
+    }
+
+    // 4. Find all unclaimed pending reports matching pending_*.json
+    const pendingFiles = dirEntries.filter(f => f.startsWith('pending_') && f.endsWith('.json'));
+    if (pendingFiles.length === 0) {
+      return { processedCount: 0, claimedCount: 0, failedCount: 0 };
+    }
+
+    for (const file of pendingFiles) {
+      const originalPath = path.join(targetDir, file);
+      const processingFilename = file.replace(/^pending_/, 'processing_');
+      const processingPath = path.join(targetDir, processingFilename);
+
+      // Clean up stale processing file if one was left from an old crash
+      if (fs.existsSync(processingPath)) {
+        try {
+          const st = fs.statSync(processingPath);
+          if (Date.now() - st.mtimeMs > 120000) {
+            fs.unlinkSync(processingPath);
+          } else {
+            // Actively claimed by another processor
+            console.log(`[PendingReports] Already claimed/processed, skipping: ${file}`);
+            continue;
+          }
+        } catch {
+          // Concurrent state change; proceed to try claim
+        }
+      }
+
+      // 5. ATOMIC FILE CLAIMING (Requirement 2 & 3)
+      // Atomically rename pending_x.json -> processing_x.json.
+      // If another process or worker already claimed it, rename will throw ENOENT (or on Windows EEXIST/EPERM/EBUSY).
+      try {
+        fs.renameSync(originalPath, processingPath);
+      } catch (renameErr) {
+        if (renameErr.code === 'ENOENT' || renameErr.code === 'EEXIST' || renameErr.code === 'EPERM' || renameErr.code === 'EBUSY') {
+          // File was already claimed or processed by another concurrent processor (Requirement 5 & 10)
+          console.log(`[PendingReports] Already claimed/processed, skipping: ${file}`);
+          continue;
+        }
+        // Unexpected rename error: log concise warning and skip
+        console.warn(`[PendingReports] Could not claim ${file}: ${renameErr.message}`);
+        continue;
+      }
+
+      claimedCount++;
+      console.log(`[PendingReports] Claimed: ${file}`);
+
+      // 6. Process the claimed file
+      let shouldDelete = false;
+      let shouldRestoreToPending = false;
+      let shouldMoveToFailed = false;
+
+      try {
+        let raw = '';
+        try {
+          raw = fs.readFileSync(processingPath, 'utf8');
+        } catch (readErr) {
+          if (readErr.code === 'ENOENT') {
+            console.log(`[PendingReports] Already claimed/processed, skipping: ${file}`);
+            continue;
+          }
+          throw readErr;
+        }
+
+        let payload = null;
+        try {
+          payload = JSON.parse(raw);
+        } catch (parseErr) {
+          console.error(`[PendingReports] ❌ Corrupted JSON in ${processingFilename}: ${parseErr.message}`);
+          shouldMoveToFailed = true;
+        }
+
+        if (payload && !shouldMoveToFailed) {
+          console.log(`[PendingReports] Processed: ${file}`);
+          let res = null;
+          try {
+            res = await requestFn(`${targetServerUrl}/api/discovery/report-job`, 'POST', payload);
+          } catch (netErr) {
+            res = { ok: false, error: netErr.message };
+          }
+
+          if (res && res.ok) {
+            shouldDelete = true;
+            processedCount++;
+            console.log(`[PendingReports] Completed: ${file}`);
+          } else {
+            console.warn(`[PendingReports] ⏳ Server returned error (${res ? res.error || res.status : 'offline'}). Retrying later.`);
+            shouldRestoreToPending = true;
+            failedCount++;
+          }
+        }
+      } catch (procErr) {
+        console.error(`[PendingReports] Error during job report processing for ${processingFilename}: ${procErr.message}`);
+        shouldRestoreToPending = true;
+        failedCount++;
+      }
+
+      // 7. SAFE DELETION / STATE RECOVERY (Requirement 4 & 6)
+      if (shouldDelete) {
+        try {
+          if (fs.existsSync(processingPath)) {
+            fs.unlinkSync(processingPath);
+          }
+        } catch (unlinkErr) {
+          if (unlinkErr.code !== 'ENOENT') {
+            console.warn(`[PendingReports] Note on unlinking ${processingFilename}: ${unlinkErr.message}`);
+          }
+        }
+      } else if (shouldRestoreToPending) {
+        // Restore to pending queue so it can be retried on next connection attempt
+        try {
+          if (fs.existsSync(processingPath)) {
+            fs.renameSync(processingPath, originalPath);
+            console.log(`[PendingReports] Restored ${processingFilename} -> ${file} for next retry.`);
+          }
+        } catch (restoreErr) {
+          if (restoreErr.code !== 'ENOENT') {
+            console.warn(`[PendingReports] Note on restoring ${processingFilename}: ${restoreErr.message}`);
+          }
+        }
+        // If server is unreachable, break loop to avoid rapid retry of all files
+        break;
+      } else if (shouldMoveToFailed) {
+        // Move unparseable/corrupted payload to failed subdirectory
+        try {
+          if (!fs.existsSync(failedDir)) {
+            fs.mkdirSync(failedDir, { recursive: true });
+          }
+          const failedPath = path.join(failedDir, `${Date.now()}_${processingFilename}`);
+          if (fs.existsSync(processingPath)) {
+            fs.renameSync(processingPath, failedPath);
+            console.warn(`[PendingReports] Moved unparseable file to: ${failedPath}`);
+          }
+        } catch (failedErr) {
+          console.warn(`[PendingReports] Note on moving to failed dir: ${failedErr.message}`);
+        }
+      }
+    }
+  } catch (e) {
+    console.error(`[PendingReports] Flush error: ${e.message}`);
+  } finally {
+    pendingReportsProcessing = false;
+  }
+
+  return { processedCount, claimedCount, failedCount };
+}
 
 // Parse CLI Arguments
 process.argv.forEach((arg) => {
@@ -60,69 +828,28 @@ if (fs.existsSync(configPath)) {
     if (cfg.serverUrl && !process.argv.some(a => a.startsWith('--server='))) {
       SERVER_URL = cfg.serverUrl.replace(/\/+$/, '');
     }
-    if (cfg.workers && !HAS_CLI_WORKERS_OVERRIDE) {
-      WORKERS_COUNT = cfg.workers;
+    if ((cfg.workers || cfg.workersCount) && !HAS_CLI_WORKERS_OVERRIDE) {
+      WORKERS_COUNT = cfg.workers || cfg.workersCount;
     }
-    if (cfg.mode && !process.argv.some(a => a.startsWith('--mode='))) {
-      BROWSER_MODE = cfg.mode;
+    if ((cfg.mode || cfg.browserMode) && !process.argv.some(a => a.startsWith('--mode='))) {
+      BROWSER_MODE = cfg.mode || cfg.browserMode;
     }
   } catch (e) {}
 }
 
 // ---------------------------------------------------------------------------
-// HTTP Request Helper
+// Robust HTTP Request Helpers with Full Status & Error Reporting
 // ---------------------------------------------------------------------------
-function testServerConnection(targetUrl) {
+function requestJson(targetUrl, method = 'GET', postData = null, headers = {}) {
   return new Promise((resolve) => {
     try {
       const parsedUrl = new URL(targetUrl);
       const isHttps = parsedUrl.protocol === 'https:';
       const client = isHttps ? https : http;
 
-      const options = {
-        hostname: parsedUrl.hostname,
-        port: parsedUrl.port || (isHttps ? 443 : 80),
-        path: parsedUrl.pathname + parsedUrl.search,
-        method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) YouTube-Local-Agent/1.0',
-        },
-        timeout: 12000,
-      };
-
-      const req = client.request(options, (res) => {
-        if (res.statusCode >= 200 && res.statusCode < 400) {
-          resolve({ ok: true, statusCode: res.statusCode });
-        } else {
-          resolve({ ok: false, error: `Server returned HTTP status ${res.statusCode} (${res.statusMessage || 'Error'})` });
-        }
-      });
-
-      req.on('error', (err) => {
-        resolve({ ok: false, error: `${err.code || 'ERR_CONNECTION'} (${err.message})` });
-      });
-
-      req.on('timeout', () => {
-        req.destroy();
-        resolve({ ok: false, error: 'ETIMEDOUT: Connection to server timed out after 12000ms' });
-      });
-
-      req.end();
-    } catch (e) {
-      resolve({ ok: false, error: e.message });
-    }
-  });
-}
-
-function makeRequest(targetUrl, method = 'GET', postData = null, headers = {}) {
-  return new Promise((resolve, reject) => {
-    try {
-      const parsedUrl = new URL(targetUrl);
-      const isHttps = parsedUrl.protocol === 'https:';
-      const client = isHttps ? https : http;
-
       const reqHeaders = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) YouTube-Local-Agent/1.0',
+        'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'en-US,en;q=0.9',
         ...headers,
       };
@@ -140,7 +867,7 @@ function makeRequest(targetUrl, method = 'GET', postData = null, headers = {}) {
         path: parsedUrl.pathname + parsedUrl.search,
         method: method,
         headers: reqHeaders,
-        timeout: 25000,
+        timeout: 15000,
       };
 
       const req = client.request(options, (res) => {
@@ -149,25 +876,70 @@ function makeRequest(targetUrl, method = 'GET', postData = null, headers = {}) {
           const redirectUrl = res.headers.location.startsWith('/')
             ? `${parsedUrl.protocol}//${parsedUrl.host}${res.headers.location}`
             : res.headers.location;
-          return resolve(makeRequest(redirectUrl, method, postData, headers));
+          return resolve(requestJson(redirectUrl, method, postData, headers));
         }
 
         let data = '';
         res.on('data', (chunk) => { data += chunk; });
         res.on('end', () => {
+          let parsed = null;
           try {
-            const parsed = JSON.parse(data);
-            resolve(parsed);
-          } catch (e) {
-            resolve(data);
+            parsed = JSON.parse(data);
+          } catch (_) {
+            parsed = data;
+          }
+
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({
+              ok: true,
+              status: res.statusCode,
+              statusMessage: res.statusMessage || 'OK',
+              data: parsed,
+              error: null
+            });
+          } else if (res.statusCode === 429) {
+            const retryAfterSec = parseInt(res.headers['retry-after'], 10) || 3;
+            const errMsg = (parsed && parsed.error) || (parsed && parsed.message) || `HTTP 429 (Too Many Requests - Rate limit exceeded. Retry-After: ${retryAfterSec}s)`;
+            resolve({
+              ok: false,
+              status: 429,
+              statusMessage: 'Too Many Requests',
+              retryAfter: retryAfterSec,
+              data: parsed,
+              error: errMsg
+            });
+          } else {
+            const errMsg = (parsed && parsed.error) || (parsed && parsed.message) || `HTTP ${res.statusCode} (${res.statusMessage || 'Error'})`;
+            resolve({
+              ok: false,
+              status: res.statusCode,
+              statusMessage: res.statusMessage || 'Error',
+              data: parsed,
+              error: errMsg
+            });
           }
         });
       });
 
-      req.on('error', (err) => resolve(null));
+      req.on('error', (err) => {
+        resolve({
+          ok: false,
+          status: 0,
+          statusMessage: 'Network Error',
+          data: null,
+          error: `${err.code || 'ERR_CONNECTION'} (${err.message})`
+        });
+      });
+
       req.on('timeout', () => {
         req.destroy();
-        resolve(null);
+        resolve({
+          ok: false,
+          status: 0,
+          statusMessage: 'Timeout',
+          data: null,
+          error: 'ETIMEDOUT: Request timed out after 15000ms'
+        });
       });
 
       if (bodyStr) {
@@ -175,100 +947,82 @@ function makeRequest(targetUrl, method = 'GET', postData = null, headers = {}) {
       }
       req.end();
     } catch (e) {
-      resolve(null);
+      resolve({
+        ok: false,
+        status: 0,
+        statusMessage: 'Exception',
+        data: null,
+        error: e.message
+      });
     }
   });
+}
+
+function testServerConnection(targetUrl) {
+  return requestJson(targetUrl, 'GET');
+}
+
+async function makeRequest(targetUrl, method = 'GET', postData = null, headers = {}) {
+  const res = await requestJson(targetUrl, method, postData, headers);
+  return res.ok ? res.data : null;
 }
 
 // ---------------------------------------------------------------------------
 // Robust YouTube String Parsers & View Count State Engine (Zero Guesswork)
 // ---------------------------------------------------------------------------
-function parseFormattedNumber(text, type = 'any') {
+function parseVideoCount(text) {
   if (!text || typeof text !== 'string') return null;
-  const t = text.trim();
-  if (!t) return null;
-
-  if (/no\s+(?:subscribers|views|aufrufe)/i.test(t)) return 0;
-
-  if (type === 'subscriber') {
-    // Guard against video count / view count mistakenly passed
-    if (/\b(?:videos?|views?|aufrufe|vues|visualizaciones)\b/i.test(t) && !/\b(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(t)) {
-      return null;
-    }
-  }
-
-  if (type === 'view') {
-    if (/\b(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(t)) {
-      return null;
-    }
-  }
-
-  let clean = t
-    .replace(/(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)/gi, '')
-    .replace(/(?:views?|aufrufe|vues|visualizaciones|reproducciones)/gi, '')
-    .trim();
-
-  if (!clean) return null;
-
-  // Multiplier pattern e.g. "1.4M", "423K", "1.25B", "1,4M"
-  const match = clean.match(/^([\d.,]+)\s*([KMBkmb])?$/);
-  if (match) {
-    let numPart = match[1];
-    const unit = (match[2] || '').toUpperCase();
-
-    if (unit) {
-      numPart = numPart.replace(',', '.');
-      const parsed = parseFloat(numPart);
-      if (isNaN(parsed)) return null;
-      if (unit === 'K') return Math.round(parsed * 1000);
-      if (unit === 'M') return Math.round(parsed * 1000000);
-      if (unit === 'B') return Math.round(parsed * 1000000000);
-    } else {
-      // Full numbers like 1,481,825 or 1.481.825 or 556,243
-      if (numPart.includes(',') && numPart.includes('.')) {
-        if (numPart.indexOf(',') < numPart.indexOf('.')) {
-          numPart = numPart.replace(/,/g, '');
-        } else {
-          numPart = numPart.replace(/\./g, '').replace(',', '.');
-        }
-      } else if (numPart.includes(',')) {
-        if ((numPart.match(/,/g) || []).length > 1) {
-          numPart = numPart.replace(/,/g, '');
-        } else {
-          const parts = numPart.split(',');
-          if (parts[1].length === 3) {
-            numPart = parts[0] + parts[1];
-          } else {
-            numPart = parts[0] + '.' + parts[1];
-          }
-        }
-      } else if (numPart.includes('.')) {
-        if ((numPart.match(/\./g) || []).length > 1) {
-          numPart = numPart.replace(/\./g, '');
-        } else {
-          const parts = numPart.split('.');
-          if (parts[1].length === 3) {
-            numPart = parts[0] + parts[1];
-          }
-        }
-      }
-
-      const parsed = parseFloat(numPart);
-      if (isNaN(parsed)) return null;
-      return Math.round(parsed);
-    }
-  }
-
-  const pureDigits = clean.replace(/[^0-9]/g, '');
-  return pureDigits ? parseInt(pureDigits, 10) : null;
-}
-
-function parseSubscriberCount(text) {
-  return parseFormattedNumber(text, 'subscriber');
+  const clean = text.replace(/videos?/i, '').replace(/vidéos/i, '').replace(/vídeos/i, '').replace(/[^0-9KMBkmb.,]/g, '').trim();
+  return parseSubscriberCount(clean);
 }
 
 function parseViewCount(text) {
-  return parseFormattedNumber(text, 'view');
+  if (!text || typeof text !== 'string') return null;
+  const t = text.trim();
+  if (!t || t === 'NOT FOUND') return null;
+  if (/no\s+(?:views|aufrufe|vues)/i.test(t)) return 0;
+
+  const viewMatch = t.match(/([\d.,]+)\s*([KMBkmb])?\s*(?:views?|aufrufe|vues|visualizaciones|reproducciones)/i);
+  let rawNum = '';
+  let unit = '';
+
+  if (viewMatch) {
+    rawNum = viewMatch[1];
+    unit = (viewMatch[2] || '').toUpperCase();
+  } else {
+    const directMatch = t.match(/^([\d.,]+)\s*([KMBkmb])?$/i);
+    if (directMatch) {
+      rawNum = directMatch[1];
+      unit = (directMatch[2] || '').toUpperCase();
+    } else {
+      const multiMatch = t.match(/([\d.,]+)\s*([KMBkmb])\b/i);
+      if (multiMatch) {
+        rawNum = multiMatch[1];
+        unit = multiMatch[2].toUpperCase();
+      } else {
+        const pureDigits = t.replace(/[^0-9]/g, '');
+        return pureDigits ? parseInt(pureDigits, 10) : null;
+      }
+    }
+  }
+
+  if (!rawNum) return null;
+  let numStr = rawNum;
+  if (unit) {
+    numStr = numStr.replace(',', '.');
+  } else {
+    numStr = numStr.replace(/,/g, '');
+  }
+
+  const numeric = parseFloat(numStr);
+  if (isNaN(numeric)) return null;
+
+  let multiplier = 1;
+  if (unit === 'K') multiplier = 1000;
+  else if (unit === 'M') multiplier = 1000000;
+  else if (unit === 'B') multiplier = 1000000000;
+
+  return Math.round(numeric * multiplier);
 }
 
 // Explicit View Sample Validator (Zero Blind Trust, Explicit Auditing)
@@ -279,8 +1033,8 @@ function validateAndBuildViewSample(videoData) {
   if (!rawViewText || observedText === 'NOT FOUND' || !videoUrl) {
     return {
       videoId: videoId || null,
-      videoTitle: videoTitle || 'Sample Video',
-      videoUrl: videoUrl || '',
+      videoTitle: videoTitle || null,
+      videoUrl: videoUrl || null,
       viewCount: null,
       views: null,
       viewCountVerified: false,
@@ -299,8 +1053,8 @@ function validateAndBuildViewSample(videoData) {
   if (parsed === null || isNaN(parsed)) {
     return {
       videoId: videoId || null,
-      videoTitle: videoTitle || 'Sample Video',
-      videoUrl: videoUrl,
+      videoTitle: videoTitle || null,
+      videoUrl: videoUrl || null,
       viewCount: null,
       views: null,
       viewCountVerified: false,
@@ -317,8 +1071,8 @@ function validateAndBuildViewSample(videoData) {
   if (parsed < 5 && !/(?:0\s*views|1\s*view|2\s*views|3\s*views|4\s*views)/i.test(observedText.toLowerCase())) {
     return {
       videoId: videoId || null,
-      videoTitle: videoTitle || 'Sample Video',
-      videoUrl: videoUrl,
+      videoTitle: videoTitle || null,
+      videoUrl: videoUrl || null,
       viewCount: null,
       views: null,
       viewCountVerified: false,
@@ -333,8 +1087,8 @@ function validateAndBuildViewSample(videoData) {
 
   return {
     videoId: videoId || null,
-    videoTitle: videoTitle || 'Sample Video',
-    videoUrl: videoUrl,
+    videoTitle: videoTitle || null,
+    videoUrl: videoUrl || null,
     viewCount: parsed,
     views: parsed,
     viewCountVerified: true,
@@ -1026,39 +1780,6 @@ function evaluateAllLeadCriteria(c, settings) {
   };
 }
 
-function extractAuthenticEmail(text) {
-  if (!text || typeof text !== 'string') return null;
-  const regex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/gi;
-  const matches = text.match(regex);
-  if (!matches || matches.length === 0) return null;
-
-  for (const raw of matches) {
-    const clean = raw.toLowerCase().trim().replace(/^[.<>("']+/, '').replace(/[.>)"',]+$/, '');
-    if (
-      clean.endsWith('.png') ||
-      clean.endsWith('.jpg') ||
-      clean.endsWith('.jpeg') ||
-      clean.endsWith('.gif') ||
-      clean.endsWith('.webp') ||
-      clean.endsWith('.svg') ||
-      clean.includes('example.com') ||
-      clean.includes('domain.com') ||
-      clean.includes('sentry.io') ||
-      clean.includes('wixpress') ||
-      clean.includes('google.com') ||
-      clean.includes('youtube.com') ||
-      clean.includes('support@') ||
-      clean.includes('noreply@') ||
-      clean.includes('yt-') ||
-      clean.length < 6
-    ) {
-      continue;
-    }
-    return clean;
-  }
-  return null;
-}
-
 // ---------------------------------------------------------------------------
 // Worker Pool Manager
 // ---------------------------------------------------------------------------
@@ -1130,6 +1851,10 @@ class LocalBrowserWorker {
     this.pageUrl = 'about:blank';
     this.browserStatus = 'READY';
     this.lastNavigation = new Date().toISOString();
+    this.isRegistered = false;
+    this.isConnected = false;
+    this.lastHeartbeatTime = 0;
+    this.currentRunId = null;
   }
 
   stop() {
@@ -1173,12 +1898,19 @@ class LocalBrowserWorker {
   }
 
   async sendHeartbeat(activeKeyword = null) {
+    const isFirstRegistration = !this.isRegistered;
+    const heartbeatUrl = `${SERVER_URL}/api/discovery/worker-heartbeat`;
+
+    if (isFirstRegistration) {
+      console.log(`[Worker ${this.id}] Connecting to: ${SERVER_URL}`);
+    }
+
     try {
       const payload = {
         workerId: this.workerId,
         hostname: os.hostname(),
         ip: '127.0.0.1',
-        type: this.browser ? 'local_live' : 'cloud_runner',
+        type: this.browser ? 'local_live' : 'local_http',
         status: this.status,
         state: this.state,
         detailedStatus: this.detailedStatus,
@@ -1194,12 +1926,47 @@ class LocalBrowserWorker {
         viewportSize: '1280x800',
       };
 
-      const resp = await makeRequest(`${SERVER_URL}/api/discovery/worker-heartbeat`, 'POST', payload);
-      if (resp && typeof resp.desiredActiveWorkers === 'number' && this.manager) {
-        this.manager.syncWorkerPool(resp.desiredActiveWorkers);
+      const res = await requestJson(heartbeatUrl, 'POST', payload);
+
+      if (res.ok) {
+        this.isConnected = true;
+        this.lastHeartbeatTime = Date.now();
+
+        if (isFirstRegistration) {
+          this.isRegistered = true;
+          console.log(`[Worker ${this.id}] Registration: SUCCESS`);
+          console.log(`[Worker ${this.id}] Server response: HTTP ${res.status}`);
+          console.log(`[Worker ${this.id}] Worker ID: ${this.workerId}`);
+        } else {
+          // Log heartbeat success periodically or when changing tasks
+        }
+
+        if (res.data && typeof res.data.targetWorkers === 'number' && this.manager) {
+          this.manager.syncWorkerPool(res.data.targetWorkers);
+        }
+        return res.data;
+      } else {
+        this.isConnected = false;
+        if (isFirstRegistration) {
+          console.error(`[Worker ${this.id}] Registration: FAILED`);
+          console.error(`[Worker ${this.id}] Server response: HTTP ${res.status || 'ERR'}`);
+          console.error(`[Worker ${this.id}] Error: ${res.error || 'Server rejected registration request'}`);
+        } else {
+          console.error(`[Worker ${this.id}] Heartbeat: FAILED`);
+          console.error(`[Worker ${this.id}] Server response: HTTP ${res.status || 'ERR'}`);
+          console.error(`[Worker ${this.id}] Error: ${res.error || 'Server rejected heartbeat request'}`);
+        }
+        return null;
       }
-      return resp;
     } catch (e) {
+      this.isConnected = false;
+      if (isFirstRegistration) {
+        console.error(`[Worker ${this.id}] Registration: FAILED`);
+      } else {
+        console.error(`[Worker ${this.id}] Heartbeat: FAILED`);
+      }
+      console.error(`[Worker ${this.id}] Server response: HTTP ERR`);
+      console.error(`[Worker ${this.id}] Error: ${e.message}`);
       return null;
     }
   }
@@ -1210,11 +1977,24 @@ class LocalBrowserWorker {
     this.detailedStatus = 'IDLE';
     this.currentAction = 'Standing by for search tasks...';
 
+    // Establish unique campaign run ID and create run CSV file at worker startup
+    if (!this.currentRunId && sqliteLeadsDb && typeof sqliteLeadsDb.formatRunId === 'function') {
+      this.currentRunId = sqliteLeadsDb.formatRunId();
+    }
+    if (this.currentRunId && sqliteLeadsDb && typeof sqliteLeadsDb.initRun === 'function') {
+      sqliteLeadsDb.initRun(this.currentRunId);
+      console.log(`[Runs] 🚀 Active scraping campaign run initialized: ${this.currentRunId}`);
+    }
+
+    // Perform initial registration attempt
+    await this.sendHeartbeat();
+
     while (!this.shouldStop) {
       try {
         await this.sendHeartbeat();
 
-        const jobResp = await makeRequest(`${SERVER_URL}/api/discovery/next-job?workerId=${this.workerId}`, 'GET');
+        const jobRes = await requestJson(`${SERVER_URL}/api/discovery/next-job?workerId=${this.workerId}`, 'GET');
+        const jobResp = jobRes.ok ? jobRes.data : null;
 
         if (jobResp && (jobResp.jobAvailable || jobResp.hasJob)) {
           const job = jobResp.job || jobResp;
@@ -1242,7 +2022,7 @@ class LocalBrowserWorker {
             this.logStep('OBSERVE', `🎬 INSPECTING VIDEO RECOMMENDATIONS: "${videoId}"`);
 
             // Report completion
-            await makeRequest(`${SERVER_URL}/api/discovery/report-video-job`, 'POST', {
+            await requestJson(`${SERVER_URL}/api/discovery/report-video-job`, 'POST', {
               workerId: this.workerId,
               parentVideoId: videoId,
               parentVideo: { videoId, videoUrl },
@@ -1271,6 +2051,56 @@ class LocalBrowserWorker {
             const discovered = Array.isArray(scrapResult) ? scrapResult : (scrapResult.discovered || []);
             const excluded = Array.isArray(scrapResult) ? [] : (scrapResult.excluded || []);
 
+            // SAFE WRITE ORDER: SQLite persistence with transaction safety (survives network failure & server downtime)
+            // 1. REAL scraped data received.
+            // 2. Data validated in scraper.
+            // 3. Save/update creators in SQLite.
+            // 4. Save historical snapshot.
+            // 5. Save keyword association (creator_keywords).
+            // 6. Record discovery event (discovery_events).
+            let jobSaved = null;
+            try {
+              if (sqliteLeadsDb && typeof sqliteLeadsDb.saveScrapedJob === 'function') {
+                jobSaved = sqliteLeadsDb.saveScrapedJob({
+                  keyword,
+                  discovered,
+                  excluded,
+                });
+                if (jobSaved && jobSaved.success) {
+                  if (jobSaved.inserted > 0 || jobSaved.updated > 0 || jobSaved.newCreators > 0) {
+                    console.log(`[SQLite] 💾 Local SQLite updated: ${jobSaved.newCreators || jobSaved.inserted} new, ${jobSaved.duplicateCreators || jobSaved.duplicates || 0} duplicate, ${jobSaved.newKeywordLinks || jobSaved.keywordsLinked} keywords, ${jobSaved.discoveryEvents || jobSaved.eventsRecorded} discovery events`);
+                  }
+                } else {
+                  console.error(`[SQLite] ❌ ERROR: Failed to save scraped job into local SQLite database: ${jobSaved ? jobSaved.error : 'Save failed'}`);
+                }
+              } else if (sqliteLeadsDb && typeof sqliteLeadsDb.saveCreators === 'function') {
+                const sqliteBatch = [...discovered, ...excluded];
+                const res = sqliteLeadsDb.saveCreators(sqliteBatch);
+                if (!res || !res.success) {
+                  console.error(`[SQLite] ❌ ERROR: Failed to save creators batch into local SQLite database`);
+                }
+              } else if (!sqliteLeadsDb) {
+                console.error(`[SQLite] ❌ ERROR: Local SQLite database module (sqlite_leads_db.js) is not loaded; cannot save scraped job.`);
+              }
+            } catch (sqliteErr) {
+              console.error(`[SQLite] ❌ ERROR: Exception during local SQLite save: ${sqliteErr.message}`);
+            }
+
+            // REAL-TIME PER-SCRAPING-RUN CSV STORAGE (data/runs/YYYY-MM-DD_HH-mm-ss.csv)
+            // Immediately append real results to dated run CSV before server reporting
+            try {
+              if (sqliteLeadsDb && typeof sqliteLeadsDb.recordRunResults === 'function') {
+                const activeRunId = runId || this.currentRunId || (typeof sqliteLeadsDb.formatRunId === 'function' ? sqliteLeadsDb.formatRunId() : null);
+                if (activeRunId) {
+                  this.currentRunId = activeRunId;
+                  const runItems = [...discovered, ...excluded];
+                  sqliteLeadsDb.recordRunResults(activeRunId, keyword, runItems, jobSaved);
+                }
+              }
+            } catch (runErr) {
+              console.error(`[Runs] ❌ ERROR: Local run CSV recording failed: ${runErr.message}`);
+            }
+
             this.state = 'SAVING';
             this.detailedStatus = 'SAVING';
             this.currentAction = `Reporting ${discovered.length} verified creators (${excluded.length} hard excluded) to server...`;
@@ -1278,7 +2108,7 @@ class LocalBrowserWorker {
 
             this.logStep('RECORD', `✅ Processed "${keyword}": ${discovered.length} Verified Leads, ${excluded.length} Excluded (India/BD)`);
 
-            await makeRequest(`${SERVER_URL}/api/discovery/report-job`, 'POST', {
+            const reportPayload = {
               workerId: this.workerId,
               keywordId,
               keyword,
@@ -1287,10 +2117,34 @@ class LocalBrowserWorker {
               runId,
               discoveredCreators: discovered,
               excludedCreators: excluded,
-            });
+            };
 
-            this.tasksCompleted++;
-            this.channelsDiscovered += discovered.length;
+            // Attempt report with automatic retries
+            let reportRes = null;
+            let reportSuccess = false;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              reportRes = await requestJson(`${SERVER_URL}/api/discovery/report-job`, 'POST', reportPayload);
+              if (reportRes.ok) {
+                reportSuccess = true;
+                break;
+              }
+              if (attempt < 3) {
+                await new Promise((r) => setTimeout(r, 1200 * attempt));
+              }
+            }
+
+            if (reportSuccess) {
+              this.tasksCompleted++;
+              this.channelsDiscovered += discovered.length;
+              this.logStep('RECORD', `✅ Synced ${discovered.length} creators with central server.`);
+            } else {
+              // NETWORK FAILURE HANDLING — RESULTS PRESERVED LOCALLY
+              const errDetail = reportRes?.error || 'Target server unreachable';
+              console.error(`\n[NETWORK FAILURE] 🛑 NETWORK FAILURE — RESULTS PRESERVED LOCALLY: ${errDetail}`);
+              this.logStep('ERROR', `NETWORK FAILURE — RESULTS PRESERVED LOCALLY (${errDetail})`);
+              savePendingReport(reportPayload);
+            }
+
             this.status = 'IDLE';
             this.state = 'IDLE';
             this.detailedStatus = 'IDLE';
@@ -1299,11 +2153,24 @@ class LocalBrowserWorker {
             this.currentChannel = null;
           }
         } else {
+          // If 429 rate limited, respect Retry-After header with exponential jittered delay
+          if (jobRes && jobRes.status === 429) {
+            const backoffSec = jobRes.retryAfter || 3;
+            const jitterMs = Math.floor(Math.random() * 1500);
+            this.currentAction = `Rate limited. Backing off for ${backoffSec}s (retry-after + jitter)...`;
+            console.warn(`[Worker ${this.id}] ⚠️ 429 Rate limited. Pausing for ${backoffSec}s + ${jitterMs}ms before polling again.`);
+            await new Promise(r => setTimeout(r, (backoffSec * 1000) + jitterMs));
+            continue;
+          }
+
+          // Idle cycle: worker stands by while the single process-level timer manages pending reports
           this.currentAction = 'Standing by for central dispatcher job...';
           this.status = 'IDLE';
           this.state = 'IDLE';
           this.detailedStatus = 'IDLE';
-          await new Promise(r => setTimeout(r, 3000));
+          // Desynchronize worker polling ticks with subtle jitter (2.5s - 3.5s)
+          const idleWaitMs = (jobResp && jobResp.pollIntervalMs) ? jobResp.pollIntervalMs : (2500 + Math.floor(Math.random() * 1000));
+          await new Promise(r => setTimeout(r, idleWaitMs));
         }
       } catch (err) {
         console.error(`[Worker ${this.id}] Job Error: ${err.message}`);
@@ -1311,7 +2178,7 @@ class LocalBrowserWorker {
         this.state = 'IDLE';
         this.detailedStatus = 'IDLE';
         this.currentAction = `Error: ${err.message}`;
-        await new Promise(r => setTimeout(r, 4000));
+        await new Promise(r => setTimeout(r, 3500 + Math.floor(Math.random() * 1000)));
       }
     }
 
@@ -1498,7 +2365,12 @@ class LocalBrowserWorker {
               channelUrl = `https://www.youtube.com${channelUrl}`;
             }
 
-            let canonicalId = channelUrl || `chan_${item.channelName}`;
+            // Must have a real YouTube channel URL (never construct from channel name)
+            if (!channelUrl || !channelUrl.startsWith('https://www.youtube.com/')) {
+              continue;
+            }
+
+            let canonicalId = null;
             let handle = null;
             const handleMatch = channelUrl.match(/@([a-zA-Z0-9_\-.]+)/);
             if (handleMatch) {
@@ -1510,7 +2382,18 @@ class LocalBrowserWorker {
               if (chanMatch) {
                 canonicalId = chanMatch[1];
                 channelUrl = `https://www.youtube.com/channel/${chanMatch[1]}`;
+              } else {
+                const userMatch = channelUrl.match(/\/(?:c|user)\/([a-zA-Z0-9_\-]+)/);
+                if (userMatch) {
+                  canonicalId = userMatch[1];
+                } else {
+                  canonicalId = channelUrl;
+                }
               }
+            }
+
+            if (!canonicalId) {
+              continue;
             }
 
             const fullVidUrl = item.videoHref.startsWith('http') ? item.videoHref : `https://www.youtube.com${item.videoHref}`;
@@ -1546,13 +2429,29 @@ class LocalBrowserWorker {
             let channelUrl = item.rawHref;
             if (channelUrl.startsWith('/')) channelUrl = `https://www.youtube.com${channelUrl}`;
 
-            let canonicalId = channelUrl;
+            if (!channelUrl || !channelUrl.startsWith('https://www.youtube.com/')) {
+              continue;
+            }
+
+            let canonicalId = null;
             let handle = null;
             const handleMatch = channelUrl.match(/@([a-zA-Z0-9_\-.]+)/);
             if (handleMatch) {
               handle = `@${handleMatch[1]}`;
               canonicalId = handle;
               channelUrl = `https://www.youtube.com/@${handleMatch[1]}`;
+            } else {
+              const chanMatch = channelUrl.match(/channel\/([a-zA-Z0-9_\-]+)/);
+              if (chanMatch) {
+                canonicalId = chanMatch[1];
+                channelUrl = `https://www.youtube.com/channel/${chanMatch[1]}`;
+              } else {
+                canonicalId = channelUrl;
+              }
+            }
+
+            if (!canonicalId) {
+              continue;
             }
 
             if (!channelsMap.has(canonicalId)) {
@@ -1628,23 +2527,55 @@ class LocalBrowserWorker {
           this.currentAction = `Reading channel page DOM metrics for "${cand.channelName}"...`;
           await this.sendHeartbeat(keyword);
 
+          // Attempt to open About channel dialog / expander to reveal full description and country metadata
+          try {
+            await this.page.evaluate(() => {
+              const moreBtn = document.querySelector('yt-description-preview-view-model button, #description-inline-expander button, button[aria-label*="about" i], button[aria-label*="more" i], .truncated-text-wiz__ws-button, #description-button, ytd-channel-tagline-renderer');
+              if (moreBtn && typeof moreBtn.click === 'function') moreBtn.click();
+            });
+            await new Promise(r => setTimeout(r, 600));
+          } catch (_) {}
+
           const channelDomData = await this.page.evaluate(() => {
-            const subEl = document.querySelector('#subscriber-count, yt-formatted-string[id="subscriber-count"], #meta yt-formatted-string[id="subscriber-count"]');
-            let subText = subEl ? subEl.innerText.trim() : '';
+            let subText = '';
+            const subEl = document.querySelector('#subscriber-count, yt-formatted-string[id="subscriber-count"], #meta yt-formatted-string[id="subscriber-count"], ytd-page-header-renderer #content-metadata span');
+            if (subEl && subEl.innerText) subText = subEl.innerText.trim();
 
             if (!subText) {
-              const allSpans = Array.from(document.querySelectorAll('span, yt-formatted-string'));
+              const allSpans = Array.from(document.querySelectorAll('span, yt-formatted-string, div.yt-content-metadata-view-model-wiz__metadata-row span'));
               const found = allSpans.find(s => /\b[\d.,]+\s*[KMBkmb]?\s*(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(s.innerText || ''));
               if (found) subText = found.innerText.trim();
             }
 
-            const aboutEl = document.querySelector('#description, #description-container, ytd-channel-about-metadata-renderer, #about-container');
-            const aboutText = aboutEl ? aboutEl.innerText : '';
+            // If still not found, search ytInitialData on window
+            if (!subText && window.ytInitialData) {
+              try {
+                const header = window.ytInitialData.header?.c4TabbedHeaderRenderer || window.ytInitialData.header?.pageHeaderRenderer;
+                const rawSubs = header?.subscriberCountText?.simpleText ||
+                                header?.subscriberCountText?.runs?.map(r => r.text).join('') ||
+                                header?.contentMetadata?.contentMetadataViewModel?.metadataRows?.[0]?.metadataParts?.[0]?.text?.content || '';
+                if (rawSubs && /\b(?:subscribers?|abonnenten|abonn[eé]s?|suscriptores|abbonati|inscritos)\b/i.test(rawSubs)) {
+                  subText = rawSubs.trim();
+                }
+              } catch (_) {}
+            }
 
-            const countryEl = document.querySelector('#details-container #country, ytd-channel-about-metadata-renderer #country, td.country-inline, #country');
+            const aboutEl = document.querySelector('ytd-about-channel-view-model, tp-yt-paper-dialog, #description, #description-container, ytd-channel-about-metadata-renderer, #about-container, yt-description-preview-view-model, .yt-channel-about-metadata-view-model-wiz');
+            let aboutText = aboutEl ? aboutEl.innerText : '';
+            const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+            if (metaDesc) aboutText += '\n' + metaDesc;
+
+            if (window.ytInitialData) {
+              try {
+                const channelMetadata = window.ytInitialData.metadata?.channelMetadataRenderer;
+                if (channelMetadata?.description) aboutText += '\n' + channelMetadata.description;
+              } catch (_) {}
+            }
+
+            const countryEl = document.querySelector('ytd-about-channel-view-model #country, #details-container #country, ytd-channel-about-metadata-renderer #country, td.country-inline, #country');
             let countryText = countryEl ? countryEl.innerText.trim() : '';
             if (!countryText) {
-              const allDetails = Array.from(document.querySelectorAll('#details-container td, ytd-channel-about-metadata-renderer tr, tr.description-item, ytd-channel-about-metadata-renderer td'));
+              const allDetails = Array.from(document.querySelectorAll('ytd-about-channel-view-model tr, ytd-about-channel-view-model td, #details-container td, ytd-channel-about-metadata-renderer tr, tr.description-item, ytd-channel-about-metadata-renderer td, tp-yt-paper-dialog td, tp-yt-paper-dialog tr'));
               for (const el of allDetails) {
                 const t = el.innerText || '';
                 if (/\b(?:location|country|país|land|pays)\b/i.test(t)) {
@@ -1667,6 +2598,16 @@ class LocalBrowserWorker {
 
             return { subText, aboutText, countryText, viewTexts, metaChanId };
           });
+
+          // Extract authentic observed email from channel description (never fabricated)
+          const authenticChannelEmail = extractAuthenticEmail(channelDomData.aboutText);
+
+          // Check observed subscriber text
+          const observedSubText = channelDomData.subText || cand.subscriberText || null;
+          const parsedSubs = parseSubscriberCount(observedSubText);
+          const subscriberCountVerified = parsedSubs !== null;
+          const subscriberDataState = subscriberCountVerified ? 'VERIFIED' : 'UNKNOWN';
+          const subscriberCountSource = subscriberCountVerified ? 'youtube_channel_page' : null;
 
           // -------------------------------------------------------------------
           // HARD INDIA / BANGLADESH EARLY TERMINATION CHECK
@@ -1706,6 +2647,17 @@ class LocalBrowserWorker {
               qualificationReason: countryCheck.exclusionReason,
               leadStatus: 'EXCLUDED',
               isLead: false,
+              subscriberCount: parsedSubs,
+              subscriberTextObserved: observedSubText || (parsedSubs !== null ? `${parsedSubs.toLocaleString()} subscribers` : 'NOT FOUND'),
+              subscriberCountVerified: subscriberCountVerified,
+              subscriberDataState: subscriberDataState,
+              subscriberCountSource: subscriberCountSource,
+              publicBusinessEmail: authenticChannelEmail,
+              emailVerified: Boolean(authenticChannelEmail),
+              emailDataState: authenticChannelEmail ? 'VERIFIED' : 'UNKNOWN',
+              emailSource: authenticChannelEmail ? 'channel_description' : null,
+              emailSourceUrl: cand.channelUrl,
+              opportunityScore: 0,
               recordValidationStatus: 'VALID',
             });
 
@@ -1719,13 +2671,6 @@ class LocalBrowserWorker {
             this.logStep('COUNTRY_VERIFIED', 'Unknown | Source: none observed (Retained for global discovery)');
           }
 
-          // Check observed subscriber text
-          const observedSubText = channelDomData.subText || cand.subscriberText || null;
-          const parsedSubs = parseSubscriberCount(observedSubText);
-          const subscriberCountVerified = parsedSubs !== null;
-          const subscriberDataState = subscriberCountVerified ? 'VERIFIED' : 'UNKNOWN';
-          const subscriberCountSource = subscriberCountVerified ? 'youtube_channel_page' : null;
-
           this.logStep('READING_CHANNEL', `Subscriber text observed: "${observedSubText || 'NOT FOUND'}" | Parsed: ${parsedSubs !== null ? parsedSubs.toLocaleString() : 'null'} (Verified: ${subscriberCountVerified ? 'YES' : 'NO'})`);
 
           // 2. Check for authentic public business email in channel description
@@ -1734,7 +2679,7 @@ class LocalBrowserWorker {
           this.currentAction = `Scanning channel description for public email...`;
           await this.sendHeartbeat(keyword);
 
-          let foundEmail = extractAuthenticEmail(channelDomData.aboutText);
+          let foundEmail = authenticChannelEmail;
           let emailSource = foundEmail ? 'channel_description' : null;
           let emailSourceUrl = foundEmail ? cand.channelUrl : null;
 
@@ -1873,8 +2818,8 @@ class LocalBrowserWorker {
             sampleVideoUrl: sampleVidUrl,
             sampleVideoTitles: cand.videoTitles,
             sampleVideoUrls: cand.videoHrefs,
-            language: 'English',
-            category: niche || 'General',
+            language: null,
+            category: niche || null,
             recordValidationStatus: 'VALID',
           };
 
@@ -1902,6 +2847,15 @@ class LocalBrowserWorker {
           };
 
           verifiedCreators.push(record);
+          console.log(`\nCHANNEL VERIFICATION\n--------------------`);
+          console.log(`Channel: ${cand.channelName || 'YouTube Creator'}`);
+          console.log(`Observed subscriber text: ${observedSubText || 'NOT FOUND'}`);
+          console.log(`Parsed subscriber count: ${parsedSubs !== null ? parsedSubs : 'null'}`);
+          console.log(`Subscriber verified: ${subscriberCountVerified ? 'YES' : 'NO'}`);
+          console.log(`Subscriber source: ${subscriberCountSource || 'none'}\n`);
+          console.log(`Observed email: ${foundEmail || 'none'}`);
+          console.log(`Email verified: ${foundEmail ? 'YES' : 'NO'}`);
+          console.log(`Email source: ${emailSource || 'none'}\n--------------------\n`);
           this.logStep('DECIDE', `[${record.qualificationStatus}] "${cand.channelName}" | Country: ${record.country} (Verified: ${record.countryVerified ? 'YES' : 'NO'}) | Subs: ${parsedSubs !== null ? parsedSubs.toLocaleString() : 'UNKNOWN'} | AvgViews: ${realAvgViews !== null ? realAvgViews.toLocaleString() : 'null'} | Email: ${foundEmail || 'null'} | Score: ${record.opportunityScore}/100 | Reason: ${record.qualificationReason}`);
         } catch (itemErr) {
           this.logStep('DECIDE', `⚠️ Error verifying "${cand.channelName}": ${itemErr.message}`);
@@ -2298,8 +3252,8 @@ class LocalBrowserWorker {
             sampleVideoUrl: sampleVUrl,
             sampleVideoTitles: cObj.vTitles,
             sampleVideoUrls: cObj.vUrls,
-            language: 'English',
-            category: niche || 'General',
+            language: null,
+            category: niche || null,
             recordValidationStatus: 'VALID',
           };
 
@@ -2326,6 +3280,15 @@ class LocalBrowserWorker {
           };
 
           results.push(record);
+          console.log(`\nCHANNEL VERIFICATION\n--------------------`);
+          console.log(`Channel: ${cObj.channelName || 'YouTube Creator'}`);
+          console.log(`Observed subscriber text: ${subTextObserved || 'NOT FOUND'}`);
+          console.log(`Parsed subscriber count: ${parsedSubs !== null ? parsedSubs : 'null'}`);
+          console.log(`Subscriber verified: ${subscriberCountVerified ? 'YES' : 'NO'}`);
+          console.log(`Subscriber source: ${subscriberCountSource || 'none'}\n`);
+          console.log(`Observed email: ${foundEmail || 'none'}`);
+          console.log(`Email verified: ${foundEmail ? 'YES' : 'NO'}`);
+          console.log(`Email source: ${emailSource || 'none'}\n--------------------\n`);
         } catch (cErr) {}
       }
 
@@ -2345,15 +3308,17 @@ async function runDiagnosticTest(keyword) {
     await worker.ensureBrowser('live');
   }
 
-  let results = [];
+  let scrapResult = { discovered: [], excluded: [] };
   if (puppeteer) {
-    results = await worker.scrapeWithPuppeteer(keyword, 'Diagnostic Test', 'live', 1000);
+    scrapResult = await worker.scrapeWithPuppeteer(keyword, 'Diagnostic Test', 'live', 1000);
   } else {
-    results = await worker.scrapeYouTubeHTTP(keyword, 'Diagnostic Test', 1000);
+    scrapResult = await worker.scrapeYouTubeHTTP(keyword, 'Diagnostic Test', 1000);
   }
 
+  const discovered = Array.isArray(scrapResult) ? scrapResult : (scrapResult.discovered || []);
+
   // Cap at 3 channels for strict diagnostic inspection
-  const testSet = results.slice(0, 3);
+  const testSet = discovered.slice(0, 3);
 
   console.log('\n==================================================');
   console.log('FINAL QUALIFICATION + VIEW-DATA INTEGRITY REPORT');
@@ -2463,8 +3428,12 @@ async function bootLocalAgent() {
   }
 
   // 2. Perform live network handshake to verify server connectivity
+  console.log(`[Local Agent] Connecting to: ${SERVER_URL}`);
   const handshake = await testServerConnection(`${SERVER_URL}/api/discovery/stats`);
   if (!handshake.ok) {
+    console.error(`[Local Agent] Handshake: FAILED`);
+    console.error(`[Local Agent] Server response: HTTP ${handshake.status || 'ERR'}`);
+    console.error(`[Local Agent] Error: ${handshake.error}`);
     console.error('\n========================================================================');
     console.error('❌ LOCAL WORKER FAILED TO START: Server Connection Error');
     console.error(`Target Server : ${SERVER_URL}`);
@@ -2475,6 +3444,8 @@ async function bootLocalAgent() {
     console.error('========================================================================\n');
     process.exit(1);
   }
+
+  console.log(`[Local Agent] Handshake: SUCCESS (HTTP ${handshake.status})`);
 
   // 3. Connection verified successfully - print exact expected status:
   console.log('\nLOCAL WORKER');
@@ -2493,9 +3464,38 @@ async function bootLocalAgent() {
 
   const poolManager = new WorkerPoolManager();
   poolManager.syncWorkerPool(WORKERS_COUNT);
+
+  // Single controlled pending reports background processor for the entire local agent process (Requirement 7)
+  startPendingReportsProcessor(5000);
 }
 
-bootLocalAgent().catch((fatalErr) => {
-  console.error('\n❌ LOCAL WORKER FATAL ERROR:', fatalErr.message || fatalErr);
-  process.exit(1);
-});
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    parseSubscriberCount,
+    parseVideoCount,
+    parseViewCount,
+    extractAuthenticEmail,
+    normalizeCountry,
+    createSearchResult,
+    verifyRealYouTubeChannel,
+    checkHardCountryExclusion,
+    buildQualifiedCreatorAfterVerification,
+    extractVerifiedChannelCountry,
+    evaluateAllLeadCriteria,
+    savePendingReport,
+    flushPendingReports,
+    startPendingReportsProcessor,
+    stopPendingReportsProcessor,
+    PENDING_REPORTS_DIR,
+  };
+}
+
+const isMainModule = (typeof module !== 'undefined' && require.main === module) ||
+  (process.argv[1] && path.resolve(process.argv[1]) === __filename);
+
+if (isMainModule) {
+  bootLocalAgent().catch((fatalErr) => {
+    console.error('\n❌ LOCAL WORKER FATAL ERROR:', fatalErr.message || fatalErr);
+    process.exit(1);
+  });
+}

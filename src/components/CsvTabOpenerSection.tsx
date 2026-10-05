@@ -8,6 +8,9 @@ import {
   Copy,
   Check,
   AlertCircle,
+  AlertTriangle,
+  HelpCircle,
+  X,
   Sparkles,
   Layers,
   Settings2,
@@ -44,6 +47,7 @@ import {
 } from '../utils/csvDatasetStorage';
 import { CsvImportModal } from './CsvImportModal';
 import { CsvDuplicateModal } from './CsvDuplicateModal';
+import { CsvDiagnosticsModal } from './CsvDiagnosticsModal';
 
 interface CsvTabOpenerSectionProps {
   onImportToWorkspace?: (videos: YouTubeVideo[]) => void;
@@ -63,6 +67,7 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   // Modals State
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
   const [isDuplicateModalOpen, setIsDuplicateModalOpen] = useState<boolean>(false);
+  const [isDiagnosticModalOpen, setIsDiagnosticModalOpen] = useState<boolean>(false);
   const [pendingImportDataset, setPendingImportDataset] = useState<CsvDataset | null>(null);
   const [existingDuplicateDataset, setExistingDuplicateDataset] = useState<CsvDataset | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -72,6 +77,7 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   const [batchSize, setBatchSize] = useState<number>(20);
   const [delayMs, setDelayMs] = useState<number>(600);
   const [currentBatchIndex, setCurrentBatchIndex] = useState<number>(0);
+  const [selectedRecordIds, setSelectedRecordIds] = useState<Set<string>>(new Set());
 
   // Execution & Live Opening State
   const [isOpening, setIsOpening] = useState<boolean>(false);
@@ -87,9 +93,86 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   const [copiedStatus, setCopiedStatus] = useState<boolean>(false);
   const [notificationMsg, setNotificationMsg] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
 
+  // Minimum Subscriber Requirement State (Part 2: Min 1,000 threshold)
+  const [minSubsFilterActive, setMinSubsFilterActive] = useState<boolean>(true);
+  const [isResolvingSubs, setIsResolvingSubs] = useState<boolean>(false);
+
   // Detail View Filters & Search
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'OPENED' | 'FAILED' | 'SKIPPED' | 'LEADS'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<
+    'OPENABLE' | 'SOURCE_ROWS' | 'PENDING' | 'OPENED' | 'FAILED' | 'SKIPPED' | 'UNDER_1000' | 'UNKNOWN_SUBS' | 'DUPLICATES' | 'INVALID' | 'LEADS'
+  >('OPENABLE');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Complete Dataset Accounting Metrics (mathematically reconciles rows vs openable URLs)
+  const totalSourceRows = activeDataset ? activeDataset.totalRows || activeDataset.items.length : 0;
+  const invalidRecordsList = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter((it) => it.isValidUrl === false || it.status === 'INVALID');
+  }, [activeDataset]);
+  const invalidUrlsCount = invalidRecordsList.length;
+
+  const validRecordsList = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter((it) => it.isValidUrl !== false && it.status !== 'INVALID');
+  }, [activeDataset]);
+  const validUrlsCount = validRecordsList.length;
+
+  const duplicateRecordsList = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter((it) => it.isDuplicate === true);
+  }, [activeDataset]);
+  const duplicateUrlsCount = duplicateRecordsList.length;
+
+  const uniqueUrlsCount = Math.max(0, validUrlsCount - duplicateUrlsCount);
+
+  // Under 1,000 subscribers (< 1,000)
+  const under1kRecordsList = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter(
+      (it) => it.isValidUrl !== false && it.status !== 'INVALID' && !it.isDuplicate && (
+        it.subscriberStatus === 'BELOW_THRESHOLD' ||
+        (typeof it.subscriberCount === 'number' && it.subscriberCount < 1000)
+      )
+    );
+  }, [activeDataset]);
+  const under1kSubsCount = under1kRecordsList.length;
+
+  // Unknown / unverified subscribers
+  const unknownSubsRecordsList = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter(
+      (it) => it.isValidUrl !== false && it.status !== 'INVALID' && !it.isDuplicate && (
+        it.subscriberStatus === 'UNKNOWN' ||
+        it.subscriberCount === null ||
+        it.subscriberCount === undefined
+      ) && it.subscriberStatus !== 'BELOW_THRESHOLD'
+    );
+  }, [activeDataset]);
+  const unknownSubsCount = unknownSubsRecordsList.length;
+
+  // Authoritative Qualified OPEN QUEUE (Pipeline: Source Order -> Valid URL -> Subscriber Threshold >= 1000 -> Deduplicate First Occurrence)
+  const openQueue = useMemo(() => {
+    if (!activeDataset) return [];
+    return activeDataset.items.filter((it) => {
+      // 1. Must be valid YouTube URL
+      if (it.isValidUrl === false || it.status === 'INVALID' || !(it.normalizedUrl || it.rawUrl)) return false;
+      // 2. First occurrence wins: duplicates do not enter open queue
+      if (it.isDuplicate) return false;
+      // 3. Minimum subscriber requirement: >= 1,000 subscribers
+      if (minSubsFilterActive) {
+        if (typeof it.subscriberCount === 'number') {
+          if (it.subscriberCount < 1000) return false;
+        } else if (it.subscriberStatus !== 'QUALIFIED') {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [activeDataset, minSubsFilterActive]);
+
+  const openableChannelsCount = openQueue.length;
+  const openedInQueueCount = openQueue.filter((it) => it.status === 'OPENED').length;
+  const remainingInQueueCount = openQueue.filter((it) => it.status === 'PENDING').length;
 
   // 1. Initial Load of Datasets from Storage
   const loadDatasets = async (selectId?: string) => {
@@ -129,10 +212,11 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   const handleSelectDataset = async (dataset: CsvDataset) => {
     setSelectedDatasetId(dataset.id);
     setActiveDataset(dataset);
+    setSelectedRecordIds(new Set());
     if (dataset.batchSize) setBatchSize(dataset.batchSize);
     if (dataset.delayMs) setDelayMs(dataset.delayMs);
     if (typeof dataset.currentBatchIndex === 'number') setCurrentBatchIndex(dataset.currentBatchIndex);
-    setStatusFilter('ALL');
+    setStatusFilter('OPENABLE');
     setSearchQuery('');
     setPopupBlockedAlert(false);
 
@@ -244,9 +328,19 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
     }
   };
 
-  // 8. BATCH RUNNER LOGIC (Sequential Opening with Real-time Persistence & Pause)
+  // 8. TAB LAUNCH RUNNER LOGIC (Immediate Tab Launch for All Selected URLs)
   const handleOpenBatchSequentially = async (recordsToOpen: CsvDatasetUrlRecord[]) => {
     if (recordsToOpen.length === 0 || !activeDataset) return;
+
+    // Filter out invalid/missing URLs that cannot be opened in browser tabs
+    const validRecordsToOpen = recordsToOpen.filter(
+      (r) => r.isValidUrl !== false && r.status !== 'INVALID' && (r.normalizedUrl || r.rawUrl)
+    );
+
+    if (validRecordsToOpen.length === 0) {
+      showNotification('No openable YouTube URLs found in the selected rows.', 'info');
+      return;
+    }
 
     setIsOpening(true);
     setIsPaused(false);
@@ -254,27 +348,18 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
     isOpeningRef.current = true;
     setPopupBlockedAlert(false);
 
-    setOpeningTotalInBatch(recordsToOpen.length);
+    setOpeningTotalInBatch(validRecordsToOpen.length);
     setOpeningCurrentIndex(0);
 
     const openedUpdates: { id: string; status: CsvUrlStatus; openedAt: string }[] = [];
+    const failedUpdates: { id: string; status: CsvUrlStatus; failedReason: string }[] = [];
+    const now = new Date().toISOString();
 
-    for (let i = 0; i < recordsToOpen.length; i++) {
-      // Check if paused or stopped
-      if (!isOpeningRef.current) break;
-
-      while (isPausedRef.current) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        if (!isOpeningRef.current) break;
-      }
-      if (!isOpeningRef.current) break;
-
-      const record = recordsToOpen[i];
-      setOpeningCurrentIndex(i + 1);
-      setOpeningCurrentUrl(record.normalizedUrl || record.rawUrl);
-
+    // 1. Immediately issue launch/open requests for all selected valid URLs during initial launch phase
+    // (Do NOT wait for tabs 1-10 to finish before launching 11-30)
+    for (let i = 0; i < validRecordsToOpen.length; i++) {
+      const record = validRecordsToOpen[i];
       const targetUrl = record.normalizedUrl || record.rawUrl;
-      const now = new Date().toISOString();
 
       try {
         const newWin = window.open(targetUrl, '_blank', 'noopener,noreferrer');
@@ -282,46 +367,56 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
           setPopupBlockedAlert(true);
         }
 
-        // Record opened status immediately
         openedUpdates.push({
           id: record.id,
           status: 'OPENED',
           openedAt: now,
         });
-
-        // Real-time progressive save every item to guarantee no data loss on close/refresh
-        await updateCsvUrlStatuses(activeDataset.id, [
-          { id: record.id, status: 'OPENED', openedAt: now },
-        ]);
-
-        // Optimistically update local active dataset state
-        setActiveDataset((prev) => {
-          if (!prev) return prev;
-          const updatedItems = prev.items.map((it) =>
-            it.id === record.id ? { ...it, status: 'OPENED' as CsvUrlStatus, openedAt: now } : it
-          );
-          const opened = updatedItems.filter((it) => it.status === 'OPENED').length;
-          const remaining = updatedItems.length - opened;
-          return {
-            ...prev,
-            items: updatedItems,
-            openedCount: opened,
-            remainingCount: remaining,
-            status: remaining === 0 ? 'COMPLETED' : 'IN_PROGRESS',
-          };
-        });
-
-        // Delay between tabs
-        if (i < recordsToOpen.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
       } catch (err) {
         console.error('Error opening tab:', err);
         setPopupBlockedAlert(true);
-        await updateCsvUrlStatuses(activeDataset.id, [
-          { id: record.id, status: 'FAILED', failedReason: 'Browser popup block / error' },
-        ]);
+        failedUpdates.push({
+          id: record.id,
+          status: 'FAILED',
+          failedReason: 'Browser popup block / error',
+        });
       }
+    }
+
+    setOpeningCurrentIndex(validRecordsToOpen.length);
+    if (validRecordsToOpen.length > 0) {
+      setOpeningCurrentUrl(validRecordsToOpen[validRecordsToOpen.length - 1].normalizedUrl || validRecordsToOpen[validRecordsToOpen.length - 1].rawUrl);
+    }
+
+    // 2. Keep existing completion and status tracking working after all tabs are launched
+    const allUpdates = [...openedUpdates, ...failedUpdates];
+    if (allUpdates.length > 0) {
+      await updateCsvUrlStatuses(activeDataset.id, allUpdates);
+
+      // Optimistically update local active dataset state
+      setActiveDataset((prev) => {
+        if (!prev) return prev;
+        const updateMap = new Map(allUpdates.map((u) => [u.id, u]));
+        const updatedItems = prev.items.map((it) => {
+          const u = updateMap.get(it.id);
+          if (!u) return it;
+          return {
+            ...it,
+            status: u.status,
+            openedAt: 'openedAt' in u && u.openedAt ? u.openedAt : it.openedAt,
+            failedReason: 'failedReason' in u ? u.failedReason : it.failedReason,
+          };
+        });
+        const opened = updatedItems.filter((it) => it.status === 'OPENED').length;
+        const remaining = updatedItems.filter((it) => it.status === 'PENDING' && it.isValidUrl !== false).length;
+        return {
+          ...prev,
+          items: updatedItems,
+          openedCount: opened,
+          remainingCount: remaining,
+          status: remaining === 0 ? 'COMPLETED' : 'IN_PROGRESS',
+        };
+      });
     }
 
     // Refresh datasets list
@@ -331,10 +426,52 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
       setDatasets((prev) => prev.map((d) => (d.id === refreshed.id ? refreshed : d)));
     }
 
+    // 3. Advance batch progress and persist position (Survives refresh, tab switching & restart)
+    const openedIdsSet = new Set(allUpdates.map((u) => u.id));
+    const nextPendingQueueIdx = openQueue.findIndex(
+      (it) => it.status === 'PENDING' && !openedIdsSet.has(it.id)
+    );
+    const nextBatchIdx = nextPendingQueueIdx >= 0 ? Math.floor(nextPendingQueueIdx / batchSize) : Math.max(0, currentBatchIndex);
+    const lastRowOpened = validRecordsToOpen[validRecordsToOpen.length - 1]?.rowNumber || 0;
+
+    setCurrentBatchIndex(nextBatchIdx);
+    await updateCsvBatchProgress(activeDataset.id, nextBatchIdx, lastRowOpened, batchSize, delayMs);
+
+    // Remove launched records from active selection
+    setSelectedRecordIds((prev) => {
+      const next = new Set(prev);
+      recordsToOpen.forEach((r) => next.delete(r.id));
+      return next;
+    });
+
     setIsOpening(false);
     setIsPaused(false);
     isOpeningRef.current = false;
     isPausedRef.current = false;
+  };
+
+  // Resolve unknown subscribers via YouTube Data API v3 or backend channel lookup
+  const handleResolveSubscribers = async () => {
+    if (!activeDataset) return;
+    setIsResolvingSubs(true);
+    try {
+      const res = await fetch(`/api/csv-datasets/${encodeURIComponent(activeDataset.id)}/resolve-subscribers`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.dataset) {
+          setActiveDataset(data.dataset);
+          setDatasets((prev) => prev.map((d) => (d.id === data.dataset.id ? data.dataset : d)));
+          showNotification(`Subscriber resolution complete. Resolved ${data.resolvedCount || 0} channels.`);
+        }
+      }
+    } catch (err) {
+      console.warn('Error resolving subscribers:', err);
+      showNotification('Failed to resolve subscribers from YouTube API', 'error');
+    } finally {
+      setIsResolvingSubs(false);
+    }
   };
 
   const handleTogglePause = () => {
@@ -353,14 +490,34 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   // 9. Batch Calculations & Pagination for Active Dataset
   const filteredRecords = useMemo(() => {
     if (!activeDataset) return [];
-    let list = activeDataset.items;
+    let list: CsvDatasetUrlRecord[] = [];
 
-    // Filter by status
-    if (statusFilter === 'PENDING') list = list.filter((it) => it.status === 'PENDING');
-    else if (statusFilter === 'OPENED') list = list.filter((it) => it.status === 'OPENED');
-    else if (statusFilter === 'FAILED') list = list.filter((it) => it.status === 'FAILED');
-    else if (statusFilter === 'SKIPPED') list = list.filter((it) => it.status === 'SKIPPED');
-    else if (statusFilter === 'LEADS') list = list.filter((it) => it.leadId || it.channelId);
+    // Filter by status tab
+    if (statusFilter === 'OPENABLE') {
+      list = openQueue;
+    } else if (statusFilter === 'SOURCE_ROWS') {
+      list = activeDataset.items; // complete source rows in immutable spreadsheet order
+    } else if (statusFilter === 'PENDING') {
+      list = openQueue.filter((it) => it.status === 'PENDING');
+    } else if (statusFilter === 'OPENED') {
+      list = activeDataset.items.filter((it) => it.status === 'OPENED');
+    } else if (statusFilter === 'FAILED') {
+      list = activeDataset.items.filter((it) => it.status === 'FAILED');
+    } else if (statusFilter === 'SKIPPED') {
+      list = activeDataset.items.filter((it) => it.status === 'SKIPPED');
+    } else if (statusFilter === 'UNDER_1000') {
+      list = under1kRecordsList;
+    } else if (statusFilter === 'UNKNOWN_SUBS') {
+      list = unknownSubsRecordsList;
+    } else if (statusFilter === 'DUPLICATES') {
+      list = duplicateRecordsList;
+    } else if (statusFilter === 'INVALID') {
+      list = invalidRecordsList;
+    } else if (statusFilter === 'LEADS') {
+      list = activeDataset.items.filter((it) => it.leadId || it.channelId);
+    } else {
+      list = openQueue;
+    }
 
     // Filter by search query
     if (searchQuery.trim()) {
@@ -372,12 +529,15 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
           (it.title && it.title.toLowerCase().includes(q)) ||
           (it.channelName && it.channelName.toLowerCase().includes(q)) ||
           (it.contactEmail && it.contactEmail.toLowerCase().includes(q)) ||
-          (it.niche && it.niche.toLowerCase().includes(q))
+          (it.niche && it.niche.toLowerCase().includes(q)) ||
+          (it.rejectionReason && it.rejectionReason.toLowerCase().includes(q)) ||
+          (it.invalidReason && it.invalidReason.toLowerCase().includes(q)) ||
+          String(it.rowNumber).includes(q)
       );
     }
 
     return list;
-  }, [activeDataset, statusFilter, searchQuery]);
+  }, [activeDataset, statusFilter, searchQuery, openQueue, under1kRecordsList, unknownSubsRecordsList, duplicateRecordsList, invalidRecordsList]);
 
   const totalFiltered = filteredRecords.length;
   const totalBatches = Math.ceil(totalFiltered / batchSize) || 1;
@@ -385,24 +545,83 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
   const pageEndIdx = Math.min(pageStartIdx + batchSize, totalFiltered);
   const currentBatchRows = filteredRecords.slice(pageStartIdx, pageEndIdx);
 
-  // Resume Target Calculation (Next pending URL index)
+  // Selected records derived list (User's selected count is the launch count)
+  const selectedRecords = useMemo(() => {
+    if (!activeDataset || selectedRecordIds.size === 0) return [];
+    return activeDataset.items.filter((it) => selectedRecordIds.has(it.id));
+  }, [activeDataset, selectedRecordIds]);
+
+  const handleSelectCountPreset = (count: number) => {
+    if (!activeDataset) return;
+    const pending = openQueue.filter((it) => it.status === 'PENDING');
+    const toSelect = pending.slice(0, count).map((it) => it.id);
+    setSelectedRecordIds(new Set(toSelect));
+    setBatchSize(count);
+  };
+
+  const handleSelectAllPending = () => {
+    if (!activeDataset) return;
+    const pending = openQueue.filter((it) => it.status === 'PENDING');
+    setSelectedRecordIds(new Set(pending.map((it) => it.id)));
+  };
+
+  const handleClearSelection = () => {
+    setSelectedRecordIds(new Set());
+  };
+
+  const handleToggleRecordSelect = (id: string) => {
+    setSelectedRecordIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleToggleSelectCurrentBatch = () => {
+    const openableInBatch = currentBatchRows.filter((r) => r.isValidUrl !== false && r.status !== 'INVALID');
+    const allSelected = openableInBatch.length > 0 && openableInBatch.every((r) => selectedRecordIds.has(r.id));
+    setSelectedRecordIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        openableInBatch.forEach((r) => next.delete(r.id));
+      } else {
+        openableInBatch.forEach((r) => next.add(r.id));
+      }
+      return next;
+    });
+  };
+
+  // Resume Target Calculation (Next pending URL index in open queue)
   const nextPendingRecord = useMemo(() => {
     if (!activeDataset) return null;
-    return activeDataset.items.find((it) => it.status === 'PENDING') || null;
-  }, [activeDataset]);
+    return openQueue.find((it) => it.status === 'PENDING') || null;
+  }, [activeDataset, openQueue]);
 
-  // Open Next Batch of Pending URLs
+  // Open Next Batch of Pending URLs (Count matches user's selected preset: 5, 10, 20, 30, 50 in strict order)
   const handleOpenNextBatch = () => {
     if (!activeDataset) return;
-    const pendingList = activeDataset.items.filter((it) => it.status === 'PENDING');
+    if (selectedRecords.length > 0) {
+      handleOpenBatchSequentially(selectedRecords);
+      return;
+    }
+    const pendingList = openQueue.filter((it) => it.status === 'PENDING');
+    if (pendingList.length === 0) {
+      showNotification('All openable channels in this queue have already been launched!', 'info');
+      return;
+    }
     const batchToOpen = pendingList.slice(0, batchSize);
     handleOpenBatchSequentially(batchToOpen);
   };
 
-  // Open All Remaining Pending URLs
+  // Open All Remaining Pending URLs in Open Queue
   const handleOpenAllRemaining = () => {
     if (!activeDataset) return;
-    const pendingList = activeDataset.items.filter((it) => it.status === 'PENDING');
+    const pendingList = openQueue.filter((it) => it.status === 'PENDING');
+    if (pendingList.length === 0) {
+      showNotification('All openable channels have already been launched!', 'info');
+      return;
+    }
     handleOpenBatchSequentially(pendingList);
   };
 
@@ -442,7 +661,7 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
       `"${(it.channelName || '').replace(/"/g, '""')}"`,
       `"${(it.contactEmail || '').replace(/"/g, '""')}"`,
       `"${(it.niche || '').replace(/"/g, '""')}"`,
-      `"${(it.subscribers || '').replace(/"/g, '""')}"`,
+      `"${String(it.subscribers || '').replace(/"/g, '""')}"`,
       `"${it.scrapingStatus || 'NOT_SCRAPED'}"`,
       `"${it.leadId || ''}"`,
     ]);
@@ -479,11 +698,14 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
         channelUrl: !isWatchUrl ? url : undefined,
         contactEmail: r.contactEmail || '',
         niche: r.niche || 'CSV Import',
-        subscribers: r.subscribers || '',
+        subscribers: String(r.subscribers || ''),
         publishedDate: '2026-08-01',
         relativeDate: 'Recent',
         viewCount: 150000,
         viewCountFormatted: '150K',
+        formattedViews: '150K',
+        isLiveStream: false,
+        isShort: false,
         duration: '10:00',
         thumbnailUrl: `https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=600&auto=format&fit=crop&q=80`,
         categoryTier: 'high',
@@ -785,21 +1007,25 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
               </div>
 
               {/* Progress Summary Metrics */}
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <span className="text-white font-bold">
-                  {activeDataset.totalUrls} Total URLs
-                </span>
-                <span className="text-white/40">•</span>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="text-[#D1FF00] font-bold">
                   ✓ {activeDataset.openedCount} Opened
                 </span>
-                <span className="text-white/40">•</span>
+                <span className="text-white/30">•</span>
                 <span className="text-amber-400 font-bold">
                   ⏳ {activeDataset.remainingCount} Remaining
                 </span>
+                {activeDataset.failedCount > 0 && (
+                  <>
+                    <span className="text-white/30">•</span>
+                    <span className="text-red-400 font-bold">
+                      ✗ {activeDataset.failedCount} Failed
+                    </span>
+                  </>
+                )}
                 {activeDataset.items.some((it) => it.leadId || it.channelId) && (
                   <>
-                    <span className="text-white/40">•</span>
+                    <span className="text-white/30">•</span>
                     <span className="text-emerald-400 font-bold flex items-center space-x-1">
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>
@@ -813,6 +1039,15 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
 
             {/* Quick Actions for Dataset */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                onClick={() => setIsDiagnosticModalOpen(true)}
+                className="px-3 py-1.5 bg-[#1a1a1a] hover:bg-amber-500/20 hover:text-amber-300 border border-white/20 text-white text-xs font-bold uppercase tracking-wider rounded-xs transition-colors flex items-center space-x-1.5"
+                title="View full audit & diagnostic report of spreadsheet rows"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                <span>Dataset Audit</span>
+              </button>
+
               <button
                 onClick={handleExportCsv}
                 className="px-3 py-1.5 bg-[#1a1a1a] hover:bg-white/10 border border-white/20 text-white text-xs font-bold uppercase tracking-wider rounded-xs transition-colors flex items-center space-x-1.5"
@@ -843,6 +1078,121 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
             </div>
           </div>
 
+          {/* =====================================================================
+              REAL DATASET STATUS COUNTERS (Part 1 & Part 2 Requirements)
+              ===================================================================== */}
+          <div className="bg-[#0D0D0D] border border-white/15 rounded-xs p-3.5 space-y-3 font-mono">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/10 pb-2">
+              <div className="flex items-center space-x-2">
+                <span className="w-2 h-2 rounded-full bg-[#D1FF00]" />
+                <span className="text-xs font-black uppercase tracking-wider text-white">
+                  Source Audit & Pipeline Counters
+                </span>
+              </div>
+              <div className="flex items-center space-x-3 text-[11px]">
+                <label className="flex items-center space-x-1.5 cursor-pointer text-white/80 hover:text-white select-none">
+                  <input
+                    type="checkbox"
+                    checked={minSubsFilterActive}
+                    onChange={(e) => setMinSubsFilterActive(e.target.checked)}
+                    className="accent-[#D1FF00] rounded-2xs"
+                  />
+                  <span className="font-bold uppercase text-[10px]">Min 1,000 Subs Filter ({minSubsFilterActive ? 'Active' : 'Disabled'})</span>
+                </label>
+                {unknownSubsCount > 0 && (
+                  <button
+                    onClick={handleResolveSubscribers}
+                    disabled={isResolvingSubs}
+                    className="px-2 py-0.5 bg-[#222] hover:bg-[#D1FF00] hover:text-black text-[#D1FF00] border border-[#D1FF00]/40 rounded-2xs text-[10px] font-bold uppercase transition-colors disabled:opacity-50"
+                  >
+                    {isResolvingSubs ? 'Resolving Subs...' : 'Verify Unknown via YouTube API'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 6 Authoritative Real Calculated Counters */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+              {/* 1. SOURCE ROWS */}
+              <div className="bg-[#141414] border border-white/10 p-2.5 rounded-2xs space-y-1">
+                <div className="text-[10px] uppercase font-bold text-white/50 tracking-wider">
+                  Source Rows
+                </div>
+                <div className="text-base font-black text-white">
+                  {totalSourceRows.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-white/40 truncate">
+                  Original spreadsheet
+                </div>
+              </div>
+
+              {/* 2. VALID YOUTUBE URLS */}
+              <div className="bg-[#141414] border border-white/10 p-2.5 rounded-2xs space-y-1">
+                <div className="text-[10px] uppercase font-bold text-cyan-400/80 tracking-wider">
+                  Valid YouTube URLs
+                </div>
+                <div className="text-base font-black text-cyan-400">
+                  {validUrlsCount.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-white/40 truncate">
+                  {invalidUrlsCount} invalid / missing
+                </div>
+              </div>
+
+              {/* 3. UNDER 1000 SUBSCRIBERS */}
+              <div className="bg-[#141414] border border-red-900/30 p-2.5 rounded-2xs space-y-1">
+                <div className="text-[10px] uppercase font-bold text-red-400/80 tracking-wider">
+                  Under 1,000 Subs
+                </div>
+                <div className="text-base font-black text-red-400">
+                  {under1kSubsCount.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-red-400/60 truncate">
+                  Rejected (&lt; 1,000)
+                </div>
+              </div>
+
+              {/* 4. UNKNOWN SUBSCRIBERS */}
+              <div className="bg-[#141414] border border-amber-900/30 p-2.5 rounded-2xs space-y-1">
+                <div className="text-[10px] uppercase font-bold text-amber-400/80 tracking-wider">
+                  Unknown Subs
+                </div>
+                <div className="text-base font-black text-amber-400">
+                  {unknownSubsCount.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-amber-400/60 truncate">
+                  {minSubsFilterActive ? 'Excluded from queue' : 'Allowed in queue'}
+                </div>
+              </div>
+
+              {/* 5. DUPLICATES */}
+              <div className="bg-[#141414] border border-blue-900/30 p-2.5 rounded-2xs space-y-1">
+                <div className="text-[10px] uppercase font-bold text-blue-400/80 tracking-wider">
+                  Duplicates
+                </div>
+                <div className="text-base font-black text-blue-400">
+                  {duplicateUrlsCount.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-blue-400/60 truncate">
+                  1st occurrence kept
+                </div>
+              </div>
+
+              {/* 6. OPENABLE CHANNELS */}
+              <div className="bg-[#141414] border border-[#D1FF00]/40 p-2.5 rounded-2xs space-y-1 shadow-[0_0_8px_rgba(209,255,0,0.15)]">
+                <div className="text-[10px] uppercase font-bold text-[#D1FF00] tracking-wider">
+                  Openable Channels
+                </div>
+                <div className="text-base font-black text-[#D1FF00]">
+                  {openableChannelsCount.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-[#D1FF00]/70 truncate">
+                  {openedInQueueCount} opened • {remainingInQueueCount} left
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* "Resume Where I Left Off" Banner */}
           {activeDataset.remainingCount > 0 && activeDataset.openedCount > 0 && nextPendingRecord && (
             <div className="p-3.5 bg-gradient-to-r from-[#D1FF00]/15 via-black to-[#111] border border-[#D1FF00]/50 rounded-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs font-mono">
@@ -864,20 +1214,20 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                 className="px-4 py-1.5 bg-[#D1FF00] hover:bg-white text-black font-extrabold uppercase tracking-wider text-xs rounded-xs transition-transform hover:scale-105 flex items-center justify-center space-x-1.5 shadow-[0_0_10px_rgba(209,255,0,0.3)] shrink-0"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Continue Next Batch ({Math.min(batchSize, activeDataset.remainingCount)} Tabs)</span>
+                <span>Continue Next ({Math.min(batchSize, activeDataset.remainingCount)} Tabs)</span>
               </button>
             </div>
           )}
 
-          {/* Batch Config Controls Bar: Preset Tab Limit (20, 30, 40, 50), Delay, Delay Options */}
+          {/* Batch Config Controls Bar: Preset Tab Limit (5, 10, 20, 30, 50 Tabs), Delay, Delay Options */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-[#111] p-3.5 border border-white/10 rounded-xs text-xs">
-            {/* 1. PRESET TAB LIMIT OPTION SELECTOR (20, 30, 40, 50 Tabs) */}
+            {/* 1. PRESET TAB LIMIT OPTION SELECTOR (5, 10, 20, 30, 50 Tabs) */}
             <div className="md:col-span-2">
               <label className="text-[10px] uppercase text-[#D1FF00] block font-bold mb-1">
-                Select Tabs Per Batch (20, 30, 40, 50)
+                Select Tabs to Launch (5, 10, 20, 30, 50)
               </label>
               <div className="flex items-center space-x-1.5">
-                {[20, 30, 40, 50].map((limit) => (
+                {[5, 10, 20, 30, 50].map((limit) => (
                   <button
                     key={limit}
                     type="button"
@@ -924,31 +1274,69 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-black p-4 border border-[#D1FF00]/40 rounded-xs shadow-lg">
             {/* Batch Info */}
             <div className="space-y-1">
-              <div className="flex items-center space-x-2 text-xs uppercase font-bold text-white">
-                <span className="text-[#D1FF00]">
+              <div className="flex flex-wrap items-center gap-2 text-xs uppercase font-bold text-white">
+                <span className="text-[#D1FF00] font-black">
                   BATCH {currentBatchIndex + 1} OF {totalBatches}
                 </span>
                 <span className="text-white/40">|</span>
                 <span className="text-white">
+                  SOURCE ROWS {currentBatchRows.length > 0 ? `${currentBatchRows[0].rowNumber}–${currentBatchRows[currentBatchRows.length - 1].rowNumber}` : '0'} OF {totalSourceRows}
+                </span>
+                <span className="text-white/40">|</span>
+                <span className="text-white/80">
                   {currentBatchRows.length} ROWS IN CURRENT PAGE
                 </span>
+                {selectedRecordIds.size > 0 && (
+                  <>
+                    <span className="text-white/40">|</span>
+                    <span className="text-[#D1FF00]">
+                      {selectedRecordIds.size} SELECTED FOR LAUNCH
+                    </span>
+                  </>
+                )}
               </div>
-              <p className="text-[11px] text-white/50">
-                Viewing rows <strong>#{pageStartIdx + 1}</strong> to <strong>#{pageEndIdx}</strong> of {totalFiltered} filtered.
+              <p className="text-[11px] text-white/50 font-mono">
+                Viewing rows <strong>#{pageStartIdx + 1}</strong> to <strong>#{pageEndIdx}</strong> of {totalFiltered} filtered (Original source rows #{currentBatchRows.length > 0 ? `${currentBatchRows[0].rowNumber}–${currentBatchRows[currentBatchRows.length - 1].rowNumber}` : '0'} in immutable spreadsheet order).
               </p>
             </div>
 
             {/* Action Buttons */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* PRIMARY LAUNCH BUTTON (User's selected count is the launch count) */}
+              {selectedRecordIds.size > 0 ? (
+                <button
+                  onClick={() => {
+                    const toOpen = activeDataset.items.filter((r) => selectedRecordIds.has(r.id));
+                    handleOpenBatchSequentially(toOpen);
+                  }}
+                  disabled={isOpening}
+                  className="px-4 py-2.5 bg-[#D1FF00] hover:bg-white disabled:opacity-40 text-black font-extrabold uppercase tracking-wider text-xs rounded-xs shadow-[0_0_12px_rgba(209,255,0,0.35)] transition-all flex items-center space-x-2"
+                  title={`Launch all ${selectedRecordIds.size} selected tabs immediately`}
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>OPEN SELECTED ({selectedRecordIds.size} TABS IMMEDIATELY)</span>
+                </button>
+              ) : (
+                <button
+                  onClick={handleOpenNextBatch}
+                  disabled={isOpening || activeDataset.remainingCount === 0}
+                  className="px-4 py-2.5 bg-[#D1FF00] hover:bg-white disabled:opacity-40 text-black font-extrabold uppercase tracking-wider text-xs rounded-xs shadow-[0_0_12px_rgba(209,255,0,0.35)] transition-all flex items-center space-x-2"
+                  title={`Launch next ${Math.min(batchSize, activeDataset.remainingCount)} tabs immediately`}
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>OPEN NEXT {Math.min(batchSize, activeDataset.remainingCount)} TABS</span>
+                </button>
+              )}
+
               {/* OPEN CURRENT PAGE BATCH */}
               <button
                 onClick={() => handleOpenBatchSequentially(currentBatchRows)}
                 disabled={isOpening || currentBatchRows.length === 0}
-                className="px-4 py-2.5 bg-[#D1FF00] hover:bg-white disabled:opacity-40 text-black font-extrabold uppercase tracking-wider text-xs rounded-xs shadow-[0_0_12px_rgba(209,255,0,0.35)] transition-all flex items-center space-x-2"
-                title={`Open ${currentBatchRows.length} browser tabs`}
+                className="px-3.5 py-2.5 bg-[#181818] hover:bg-white/10 border border-white/20 text-white font-bold uppercase tracking-wider text-xs rounded-xs transition-colors flex items-center space-x-1.5"
+                title={`Open all ${currentBatchRows.length} tabs on current page`}
               >
-                <ExternalLink className="w-4 h-4" />
-                <span>OPEN CURRENT BATCH ({currentBatchRows.length} TABS)</span>
+                <Play className="w-3.5 h-3.5" />
+                <span>PAGE ROWS ({currentBatchRows.length})</span>
               </button>
 
               {/* OPEN ALL REMAINING */}
@@ -960,7 +1348,7 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                   title={`Open all ${activeDataset.remainingCount} pending URLs`}
                 >
                   <Play className="w-4 h-4 fill-current" />
-                  <span>OPEN ALL REMAINING ({activeDataset.remainingCount})</span>
+                  <span>OPEN ALL ({activeDataset.remainingCount})</span>
                 </button>
               )}
 
@@ -1034,33 +1422,22 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { key: 'ALL', label: 'All', count: activeDataset.items.length },
+                  { key: 'OPENABLE' as const, label: 'Openable Queue', count: openableChannelsCount },
+                  { key: 'SOURCE_ROWS' as const, label: 'All Source Rows', count: totalSourceRows },
+                  { key: 'PENDING' as const, label: 'Pending in Queue', count: remainingInQueueCount },
+                  { key: 'OPENED' as const, label: 'Opened', count: activeDataset.items.filter((i) => i.status === 'OPENED').length },
+                  { key: 'UNDER_1000' as const, label: '< 1K Subs (Rejected)', count: under1kSubsCount },
+                  { key: 'UNKNOWN_SUBS' as const, label: 'Unknown Subs', count: unknownSubsCount },
+                  { key: 'DUPLICATES' as const, label: 'Duplicates', count: duplicateUrlsCount },
+                  ...(invalidUrlsCount > 0
+                    ? [{ key: 'INVALID' as const, label: 'Not Openable', count: invalidUrlsCount }]
+                    : []),
                   {
-                    key: 'PENDING',
-                    label: 'Pending',
-                    count: activeDataset.items.filter((i) => i.status === 'PENDING').length,
-                  },
-                  {
-                    key: 'OPENED',
-                    label: 'Opened',
-                    count: activeDataset.items.filter((i) => i.status === 'OPENED').length,
-                  },
-                  {
-                    key: 'FAILED',
-                    label: 'Failed',
-                    count: activeDataset.items.filter((i) => i.status === 'FAILED').length,
-                  },
-                  {
-                    key: 'SKIPPED',
-                    label: 'Skipped',
-                    count: activeDataset.items.filter((i) => i.status === 'SKIPPED').length,
-                  },
-                  {
-                    key: 'LEADS',
+                    key: 'LEADS' as const,
                     label: 'Verified Leads',
                     count: activeDataset.items.filter((i) => i.leadId || i.channelId).length,
                   },
-                ] as const
+                ]
               ).map((tab) => (
                 <button
                   key={tab.key}
@@ -1071,13 +1448,27 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                   className={`px-3 py-1.5 font-bold uppercase rounded-xs transition-colors flex items-center space-x-1.5 ${
                     statusFilter === tab.key
                       ? 'bg-[#D1FF00] text-black shadow-xs'
+                      : tab.key === 'UNDER_1000'
+                      ? 'bg-red-950/20 text-red-300 hover:bg-red-900/30 border border-red-900/40'
+                      : tab.key === 'UNKNOWN_SUBS'
+                      ? 'bg-amber-950/20 text-amber-300 hover:bg-amber-900/30 border border-amber-900/40'
+                      : tab.key === 'INVALID'
+                      ? 'bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 border border-amber-500/30'
                       : 'bg-[#141414] text-white/60 hover:text-white border border-white/10'
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
                     className={`text-[10px] px-1 py-0.2 rounded-2xs ${
-                      statusFilter === tab.key ? 'bg-black text-[#D1FF00]' : 'bg-white/10 text-white/50'
+                      statusFilter === tab.key
+                        ? 'bg-black text-[#D1FF00]'
+                        : tab.key === 'UNDER_1000'
+                        ? 'bg-red-950 text-red-300 font-bold'
+                        : tab.key === 'UNKNOWN_SUBS'
+                        ? 'bg-amber-950 text-amber-300 font-bold'
+                        : tab.key === 'INVALID'
+                        ? 'bg-amber-500/20 text-amber-300 font-bold'
+                        : 'bg-white/10 text-white/50'
                     }`}
                   >
                     {tab.count}
@@ -1131,11 +1522,68 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
             </div>
           )}
 
+          {/* Quick Tab Launch Selection Toolbar (User's selected count is the launch count) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#141414] p-2.5 border border-white/10 rounded-xs text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-white/50 uppercase mr-1">Select to Open:</span>
+              {[5, 10, 20, 30, 50].map((count) => (
+                <button
+                  key={count}
+                  type="button"
+                  onClick={() => handleSelectCountPreset(count)}
+                  className={`px-2.5 py-1 text-[11px] font-extrabold uppercase rounded-2xs transition-colors border ${
+                    selectedRecordIds.size === count
+                      ? 'bg-[#D1FF00] text-black border-[#D1FF00] shadow-[0_0_8px_rgba(209,255,0,0.3)]'
+                      : 'bg-black text-white/70 hover:text-white border-white/20'
+                  }`}
+                  title={`Select first ${count} pending tabs to launch immediately`}
+                >
+                  {count} Tabs
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={handleSelectAllPending}
+                className="px-2.5 py-1 text-[11px] font-bold uppercase rounded-2xs bg-black text-white/70 hover:text-white border border-white/20 transition-colors"
+                title="Select all pending tabs"
+              >
+                All Pending ({activeDataset.remainingCount})
+              </button>
+              {selectedRecordIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearSelection}
+                  className="px-2 py-1 text-[11px] text-white/40 hover:text-white underline uppercase transition-colors"
+                >
+                  Clear Selection
+                </button>
+              )}
+            </div>
+
+            {selectedRecordIds.size > 0 && (
+              <span className="text-[11px] font-bold text-[#D1FF00] uppercase">
+                ✓ {selectedRecordIds.size} tabs selected for immediate launch
+              </span>
+            )}
+          </div>
+
           {/* Interactive URL Data Table */}
           <div className="border border-white/10 rounded-xs overflow-x-auto bg-[#0A0A0A]">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-[#141414] text-white/60 uppercase font-bold tracking-wider border-b border-white/10 text-[10px]">
+                  <th className="p-3 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={
+                        currentBatchRows.length > 0 &&
+                        currentBatchRows.every((r) => selectedRecordIds.has(r.id))
+                      }
+                      onChange={handleToggleSelectCurrentBatch}
+                      className="rounded-xs accent-[#D1FF00] cursor-pointer"
+                      title="Select/Deselect current page"
+                    />
+                  </th>
                   <th className="p-3 w-12 text-center">Row</th>
                   <th className="p-3">Status</th>
                   <th className="p-3">YouTube URL</th>
@@ -1152,15 +1600,51 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                   const isOpened = record.status === 'OPENED';
                   const isFailed = record.status === 'FAILED';
                   const isSkipped = record.status === 'SKIPPED';
+                  const isSelected = selectedRecordIds.has(record.id);
                   const targetUrl = record.normalizedUrl || record.rawUrl;
 
                   return (
                     <tr
                       key={record.id}
                       className={`hover:bg-white/5 transition-colors ${
-                        isOpened ? 'bg-[#D1FF00]/5' : isFailed ? 'bg-red-950/20' : ''
+                        isSelected
+                          ? 'bg-[#D1FF00]/10'
+                          : isOpened
+                          ? 'bg-[#D1FF00]/5'
+                          : isFailed
+                          ? 'bg-red-950/20'
+                          : ''
                       }`}
                     >
+                      {/* Selection Checkbox */}
+                      <td className="p-3 text-center">
+                        {record.isValidUrl === false || record.status === 'INVALID' ? (
+                          <span title="Invalid/missing URL cannot be selected for launch">
+                            <Square className="w-3.5 h-3.5 mx-auto text-white/10 cursor-not-allowed" />
+                          </span>
+                        ) : record.isDuplicate ? (
+                          <span title={`Duplicate URL: First occurrence was kept at Row #${record.duplicateOfRow}`}>
+                            <Square className="w-3.5 h-3.5 mx-auto text-blue-400/20 cursor-not-allowed" />
+                          </span>
+                        ) : minSubsFilterActive && (record.subscriberStatus === 'BELOW_THRESHOLD' || (typeof record.subscriberCount === 'number' && record.subscriberCount < 1000)) ? (
+                          <span title={record.rejectionReason || 'Rejected: Below 1,000 subscriber threshold'}>
+                            <Square className="w-3.5 h-3.5 mx-auto text-red-400/20 cursor-not-allowed" />
+                          </span>
+                        ) : minSubsFilterActive && (record.subscriberStatus === 'UNKNOWN' || record.subscriberCount === null || record.subscriberCount === undefined) ? (
+                          <span title="Subscriber count unknown. Excluded from launch queue while min 1,000 subs filter is active.">
+                            <Square className="w-3.5 h-3.5 mx-auto text-amber-400/20 cursor-not-allowed" />
+                          </span>
+                        ) : (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleRecordSelect(record.id)}
+                            className="rounded-xs accent-[#D1FF00] cursor-pointer"
+                            title={`Select row #${record.rowNumber} for launch`}
+                          />
+                        )}
+                      </td>
+
                       {/* Row number */}
                       <td className="p-3 text-center text-white/40 font-mono text-[11px]">
                         #{record.rowNumber}
@@ -1168,44 +1652,105 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
 
                       {/* Status Selector Dropdown / Badge */}
                       <td className="p-3">
-                        <select
-                          value={record.status}
-                          onChange={(e) => handleUpdateUrlStatus(record, e.target.value as CsvUrlStatus)}
-                          className={`bg-black border text-[11px] font-bold uppercase rounded-2xs px-2 py-1 focus:outline-none ${
-                            isOpened
-                              ? 'border-[#D1FF00]/60 text-[#D1FF00]'
-                              : isFailed
-                              ? 'border-red-600 text-red-400'
-                              : isSkipped
-                              ? 'border-amber-600 text-amber-400'
-                              : 'border-white/20 text-white/60'
-                          }`}
-                        >
-                          <option value="PENDING">Pending</option>
-                          <option value="OPENED">✓ Opened</option>
-                          <option value="SKIPPED">Skipped</option>
-                          <option value="FAILED">Failed</option>
-                        </select>
+                        {record.isValidUrl === false || record.status === 'INVALID' ? (
+                          <span
+                            className="px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/40 rounded-2xs text-[10px] font-bold uppercase inline-flex items-center space-x-1"
+                            title={record.invalidReason || 'Non-openable lead record'}
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                            <span>{!record.rawUrl || !record.rawUrl.trim() ? 'Missing URL' : 'Invalid URL'}</span>
+                          </span>
+                        ) : record.isDuplicate ? (
+                          <span
+                            className="px-2 py-0.5 bg-blue-500/15 text-blue-300 border border-blue-500/40 rounded-2xs text-[10px] font-bold uppercase inline-flex items-center space-x-1"
+                            title={`Duplicate URL: Matches Row #${record.duplicateOfRow}. First occurrence was kept in open queue.`}
+                          >
+                            <Copy className="w-2.5 h-2.5 shrink-0" />
+                            <span>Dupe (Row #{record.duplicateOfRow})</span>
+                          </span>
+                        ) : (record.subscriberStatus === 'BELOW_THRESHOLD' || (typeof record.subscriberCount === 'number' && record.subscriberCount < 1000)) ? (
+                          <span
+                            className="px-2 py-0.5 bg-red-500/15 text-red-300 border border-red-500/40 rounded-2xs text-[10px] font-bold uppercase inline-flex items-center space-x-1"
+                            title={record.rejectionReason || `REJECTED — BELOW SUBSCRIBER THRESHOLD (${record.subscriberCount?.toLocaleString() || record.subscribers} subs < 1,000)`}
+                          >
+                            <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                            <span>Below 1k Subs</span>
+                          </span>
+                        ) : minSubsFilterActive && (record.subscriberStatus === 'UNKNOWN' || record.subscriberCount === null || record.subscriberCount === undefined) ? (
+                          <span
+                            className="px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/40 rounded-2xs text-[10px] font-bold uppercase inline-flex items-center space-x-1"
+                            title="SUBSCRIBER COUNT UNKNOWN (Excluded from open queue while filter active)"
+                          >
+                            <HelpCircle className="w-2.5 h-2.5 shrink-0" />
+                            <span>Subs Unknown</span>
+                          </span>
+                        ) : (
+                          <select
+                            value={record.status}
+                            onChange={(e) => handleUpdateUrlStatus(record, e.target.value as CsvUrlStatus)}
+                            className={`bg-black border text-[11px] font-bold uppercase rounded-2xs px-2 py-1 focus:outline-none ${
+                              isOpened
+                                ? 'border-[#D1FF00]/60 text-[#D1FF00]'
+                                : isFailed
+                                ? 'border-red-600 text-red-400'
+                                : isSkipped
+                                ? 'border-amber-600 text-amber-400'
+                                : 'border-white/20 text-white/60'
+                            }`}
+                          >
+                            <option value="PENDING">Pending</option>
+                            <option value="OPENED">✓ Opened</option>
+                            <option value="SKIPPED">Skipped</option>
+                            <option value="FAILED">Failed</option>
+                          </select>
+                        )}
                       </td>
 
                       {/* URL with Canonical info */}
                       <td className="p-3 max-w-[260px]">
-                        <div className="space-y-0.5">
-                          <a
-                            href={targetUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[#D1FF00] hover:underline flex items-center space-x-1 truncate font-mono text-xs"
-                          >
-                            <span className="truncate">{targetUrl}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0 text-white/40" />
-                          </a>
-                          {record.canonicalId && record.canonicalId !== targetUrl && (
-                            <span className="text-[10px] text-white/40 truncate block font-mono">
-                              Canonical: {record.canonicalId}
+                        {record.isValidUrl === false || record.status === 'INVALID' ? (
+                          <div className="space-y-0.5">
+                            {record.rawUrl && record.rawUrl.trim() ? (
+                              <span className="text-amber-200 font-mono text-xs truncate block line-through opacity-80" title={record.rawUrl}>
+                                {record.rawUrl}
+                              </span>
+                            ) : (
+                              <span className="text-white/30 italic text-[11px] block">
+                                [Blank / Missing URL in Source Row]
+                              </span>
+                            )}
+                            <span className="text-[10px] text-amber-400/90 font-mono block truncate" title={record.invalidReason}>
+                              ⚠ {record.invalidReason || 'Not an openable link'}
                             </span>
-                          )}
-                        </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <a
+                              href={targetUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#D1FF00] hover:underline flex items-center space-x-1 truncate font-mono text-xs"
+                            >
+                              <span className="truncate">{targetUrl}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0 text-white/40" />
+                            </a>
+                            {record.canonicalId && record.canonicalId !== targetUrl && (
+                              <span className="text-[10px] text-white/40 truncate block font-mono">
+                                Canonical: {record.canonicalId}
+                              </span>
+                            )}
+                            {record.isDuplicate && (
+                              <span className="text-[10px] text-blue-400 block font-mono">
+                                Duplicate of Row #{record.duplicateOfRow} (1st occurrence kept)
+                              </span>
+                            )}
+                            {record.rejectionReason && !record.isDuplicate && (
+                              <span className="text-[10px] text-red-400 block font-mono truncate" title={record.rejectionReason}>
+                                {record.rejectionReason}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
 
                       {/* Channel Name / Title */}
@@ -1228,8 +1773,14 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                       {/* Niche & Subs */}
                       <td className="p-3 text-white/70 text-[11px]">
                         <div>{record.niche || '—'}</div>
-                        {record.subscribers && (
+                        {typeof record.subscriberCount === 'number' ? (
+                          <div className={`text-[10px] font-mono ${record.subscriberCount >= 1000 ? 'text-[#D1FF00]' : 'text-red-400'}`}>
+                            {record.subscriberCount.toLocaleString()} subs {record.subscriberCount >= 1000 ? '✓ (>=1k)' : '✗ (<1k)'}
+                          </div>
+                        ) : record.subscribers ? (
                           <div className="text-[10px] text-white/40">{record.subscribers} subs</div>
+                        ) : (
+                          <div className="text-[10px] text-amber-400/70 italic">Subs unknown</div>
                         )}
                       </td>
 
@@ -1266,24 +1817,53 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
                       {/* Actions */}
                       <td className="p-3 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end space-x-1">
-                          <button
-                            onClick={() => {
-                              window.open(targetUrl, '_blank', 'noopener,noreferrer');
-                              handleUpdateUrlStatus(record, 'OPENED');
-                            }}
-                            className="px-2 py-1 bg-[#222] hover:bg-[#D1FF00] hover:text-black border border-white/20 text-white text-[10px] font-bold uppercase rounded-2xs transition-colors"
-                            title="Open single tab in browser"
-                          >
-                            Open Tab
-                          </button>
+                          {record.isValidUrl === false || record.status === 'INVALID' ? (
+                            <button
+                              disabled
+                              className="px-2 py-1 bg-white/5 border border-white/10 text-white/30 text-[10px] font-bold uppercase rounded-2xs cursor-not-allowed"
+                              title={record.invalidReason || 'Cannot open: URL is missing or invalid'}
+                            >
+                              Not Openable
+                            </button>
+                          ) : record.isDuplicate ? (
+                            <button
+                              disabled
+                              className="px-2 py-1 bg-blue-950/20 border border-blue-900/30 text-blue-300/50 text-[10px] font-bold uppercase rounded-2xs cursor-not-allowed"
+                              title={`Duplicate of Row #${record.duplicateOfRow} (First occurrence was kept)`}
+                            >
+                              Duplicate
+                            </button>
+                          ) : minSubsFilterActive && (record.subscriberStatus === 'BELOW_THRESHOLD' || (typeof record.subscriberCount === 'number' && record.subscriberCount < 1000)) ? (
+                            <button
+                              disabled
+                              className="px-2 py-1 bg-red-950/20 border border-red-900/30 text-red-300/50 text-[10px] font-bold uppercase rounded-2xs cursor-not-allowed"
+                              title={`Rejected: ${record.subscriberCount?.toLocaleString() || record.subscribers} subscribers is below 1,000 minimum threshold`}
+                            >
+                              Below 1k Subs
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                window.open(targetUrl, '_blank', 'noopener,noreferrer');
+                                handleUpdateUrlStatus(record, 'OPENED');
+                              }}
+                              className="px-2 py-1 bg-[#222] hover:bg-[#D1FF00] hover:text-black border border-white/20 text-white text-[10px] font-bold uppercase rounded-2xs transition-colors"
+                              title="Open single tab in browser"
+                            >
+                              Open Tab
+                            </button>
+                          )}
 
                           <button
                             onClick={() => {
-                              navigator.clipboard.writeText(targetUrl);
-                              showNotification(`Copied URL to clipboard`);
+                              const textToCopy = targetUrl || record.channelName || '';
+                              if (textToCopy) {
+                                navigator.clipboard.writeText(textToCopy);
+                                showNotification(`Copied to clipboard`);
+                              }
                             }}
                             className="p-1 bg-[#181818] hover:bg-white/10 border border-white/10 text-white/50 hover:text-white rounded-2xs"
-                            title="Copy single URL"
+                            title="Copy link or info"
                           >
                             <Copy className="w-3 h-3" />
                           </button>
@@ -1325,6 +1905,21 @@ export const CsvTabOpenerSection: React.FC<CsvTabOpenerSectionProps> = ({
           setExistingDuplicateDataset(null);
         }}
       />
+
+      {/* 2.5 Diagnostic Audit Modal (Audit missing / invalid records transparently) */}
+      {activeDataset && (
+        <CsvDiagnosticsModal
+          isOpen={isDiagnosticModalOpen}
+          onClose={() => setIsDiagnosticModalOpen(false)}
+          datasetName={activeDataset.name}
+          totalSourceRows={totalSourceRows}
+          validUrlsCount={validUrlsCount}
+          invalidUrlsCount={invalidUrlsCount}
+          duplicateUrlsCount={duplicateUrlsCount}
+          uniqueUrlsCount={uniqueUrlsCount}
+          records={activeDataset.items}
+        />
+      )}
 
       {/* 3. Restart Confirmation Modal */}
       {restartConfirmId && (

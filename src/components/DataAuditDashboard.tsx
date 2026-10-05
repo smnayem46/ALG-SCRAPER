@@ -263,6 +263,16 @@ export const DataAuditDashboard: React.FC<DataAuditDashboardProps> = ({
               {reverifyingAll ? 'Re-verifying...' : 'Re-verify All on YouTube'}
             </button>
             <button
+              onClick={() => {
+                window.location.href = '/api/discovery/export/leads?format=csv&leadOnly=false';
+              }}
+              className="px-3.5 py-2 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white rounded-lg flex items-center gap-2 shadow-sm transition border border-zinc-700"
+              title="Export all discovered channels from persistent database"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-lime-400" />
+              Export All Channels CSV
+            </button>
+            <button
               onClick={handleExportVerifiedLeads}
               className="px-3.5 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg flex items-center gap-2 shadow-sm transition"
             >
